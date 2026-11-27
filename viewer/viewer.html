@@ -1978,13 +1978,42 @@ marked.setOptions({
   gfm: true,
 });
 
+// GFM strikethrough is spec'd as "a matching pair of ONE OR TWO tildes," so
+// marked's stock `del` tokenizer happily treats a single bare `~` as a
+// strikethrough delimiter. That collides with how these transcripts are
+// actually written — a lone `~` is near-universally "approximately" (`~3×`,
+// `~20%`, ...), never an intentional strikethrough — and with several lone
+// tildes in one paragraph, the lexer pairs the first one with whichever
+// LATER tilde happens to be immediately preceded by a non-whitespace
+// character (its matching rule), which can be many sentences away and can
+// land mid-token. Observed in the wild: a paragraph with "~3×" and "~10×"
+// (each preceded by a space, so neither can close anything) followed later
+// by "**~4×**" — the tilde right after "**" IS preceded by a non-space
+// character, so it closes the span all the way back to the first lone
+// tilde, swallowing the "**" that was meant to open bold around "4×" into
+// the strikethrough's raw text and leaving its closing "**" an orphan that
+// prints as literal asterisks.
+//
+// Fix: only recognize the genuine `~~...~~` (two-tilde) form. Returning
+// `undefined` here — not `false` — is deliberate: `false` is what tells
+// marked.use()'s merge wrapper to fall back to the stock lenient tokenizer
+// below, which is exactly the behavior being removed. `undefined` means "no
+// match," so a bare `~` just falls through to ordinary text, same as any
+// other punctuation character.
+const STRICT_DEL_RE = /^~~(?=[^\s~])([\s\S]*?[^\s~])~~(?!~)/;
+function strictDel(src) {
+  const m = STRICT_DEL_RE.exec(src);
+  if (!m) return undefined;
+  return { type: 'del', raw: m[0], text: m[1], tokens: this.lexer.inlineTokens(m[1]) };
+}
+
 const renderer = new marked.Renderer();
 renderer.code = (code, lang) => {
   const language = hljs.getLanguage(lang) ? lang : 'plaintext';
   const highlighted = hljs.highlight(code, { language }).value;
   return `<pre><button class="copy-btn" onclick="copyCode(this)">copy</button><code class="hljs language-${language}">${highlighted}</code></pre>`;
 };
-marked.use({ renderer });
+marked.use({ renderer, tokenizer: { del: strictDel } });
 
 function copyCode(btn) {
   const code = btn.nextElementSibling.innerText;

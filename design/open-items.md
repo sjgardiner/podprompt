@@ -67,6 +67,26 @@ container design and are not knowable from here:
   - Egress to `api.anthropic.com` — direct, or is the internal LiteLLM
     mandatory?
 
-**Whether the PodPrompt image should be SL7-based is not settled.** The
-objection on the table: SL7's own toolchain is ancient and the host is natively
-AL9. See the containerization design when it exists.
+**The base is SL7 — settled by what gets mounted.** `/cvmfs` is the mount that
+matters, and the binaries are ROOT and LArSoft UPS products built for SL7.
+That is the canonical case for needing an SL7 userspace rather than a marginal
+one: it is why Fermilab ships `fnal-wn-sl7` at all, and why the AL9 + Spack
+migration exists as a project. If those builds ran on AL9, that migration would
+not be needed.
+
+The "SL7 is ancient" objection is answered by scope, not by refusing SL7: the
+SL7 base supplies ONLY libc and the system libraries ROOT/LArSoft link against.
+Every tool the agent itself touches — node, git, ripgrep, python — comes from a
+bound runtime prefix and is current.
+
+**And the prefix is migration-proof, which is the point.** Everything in it
+targets glibc >= 2.17, satisfied by SL7 (2.17) and AL9 (2.34) alike (measured:
+micromamba's own max symbol is GLIBC_2.17; conda-forge git 2.56.1, ripgrep
+16.0.0 and python 3.15.2 all declare `__glibc >=2.17`; node has glibc-217
+builds through v26; opencode's binary tops out at GLIBC_2.17 and ships a musl
+variant besides). So when AL9 + Spack lands, the same prefix runs natively or
+in an AL9 container — swapping the base image, not rebuilding the toolchain.
+
+Probe section 6 (the same binaries inside stock AL9) therefore stops being a
+base-image decision and becomes a MIGRATION-READINESS check: run it again
+later and it tells you when SL7 can be dropped.

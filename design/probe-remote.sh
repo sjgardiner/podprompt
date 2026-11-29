@@ -27,6 +27,31 @@
 say() { printf '\n== %s ==\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# ── Run this on the BARE HOST, not inside a container ───────────────────────
+# Section 5 asks "do these binaries work OUTSIDE SL7?". Run inside an SL7
+# container it answers "everything resolves" — which is true, trivially, and
+# the opposite of what was being asked. That is a successful-looking run that
+# produces a design-breaking wrong answer, so it is refused rather than
+# warned about.
+if [ -n "$APPTAINER_CONTAINER$SINGULARITY_CONTAINER" ]; then
+    cat >&2 <<EOF
+REFUSING TO RUN: this is inside a container.
+
+  container: ${APPTAINER_CONTAINER:-$SINGULARITY_CONTAINER}
+
+Sections 1-4 would describe the container rather than the host, and section 5
+would report that your SL7 binaries resolve their libraries — inside SL7. They
+do. That is not the question; the question is whether they resolve WITHOUT it.
+
+Exit to the bare AL9 host and run it there. Section 6 enters a container for
+you, which is the controlled version of the same comparison.
+
+Override with PROBE_FORCE=1 only if you know why you want the container's view.
+EOF
+    [ "$PROBE_FORCE" = 1 ] || exit 2
+    echo "PROBE_FORCE=1 — continuing inside the container anyway." >&2
+fi
+
 say "1. identity and host"
 id
 echo "HOME=$HOME  (fs type: $(stat -f -c '%T' "$HOME" 2>/dev/null || echo '?'))"
@@ -56,11 +81,20 @@ fi
 echo "/dev/fuse: $(ls -l /dev/fuse 2>/dev/null || echo 'absent')"
 echo "squashfuse: $(command -v squashfuse || echo 'absent')"
 
-say "3. egress (does the agent reach a model API?)"
-for url in https://api.anthropic.com/v1/messages https://registry.npmjs.org/ https://unofficial-builds.nodejs.org/; do
-    printf '  %-45s %s\n' "$url" \
+say "3. egress"
+# api.anthropic.com decides whether the internal LiteLLM gateway is optional or
+# mandatory. The registry URLs decide whether section 6 can pull an image and
+# whether the image can be BUILT anywhere with a network, as opposed to
+# assembled from local parts. 405 from the Anthropic endpoint is a PASS — it
+# means we reached it and it rejected an unauthenticated GET, which is correct.
+for url in https://api.anthropic.com/v1/messages \
+           https://registry-1.docker.io/v2/ \
+           https://registry.npmjs.org/ \
+           https://unofficial-builds.nodejs.org/; do
+    printf '  %-42s %s\n' "$url" \
         "$(curl -sS -o /dev/null -m 10 -w '%{http_code}' "$url" 2>&1 || echo FAILED)"
 done
+echo "  (000/FAILED = blocked. 2xx/3xx/4xx = reachable.)"
 
 say "4. runtime bits"
 echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-(unset)}"
@@ -106,25 +140,59 @@ else
 fi
 
 say "6. the same binaries inside a stock AL9 container"
-# The decisive test, and only possible where apptainer can pull. If they run
-# here, an AL9-based PodPrompt image runs them too, and the whole SL7 question
-# goes away.
+# The decisive test: if they run in a plain AL9 container, an AL9-based
+# PodPrompt image runs them too and the SL7 question goes away entirely.
+#
+# NOTE ON "docker://". That is a REGISTRY URI, not a dependency. Apptainer
+# speaks the OCI registry protocol itself: it fetches the layers and converts
+# them to a SIF in userspace. No Docker daemon, no root, nothing to install.
+# It does need egress to a registry, which is what section 3 checks — and
+# where that is blocked, an already-unpacked CVMFS image works with no network
+# at all, which is the usual arrangement on a lab cluster.
+#
+# Override the image with:  PROBE_AL9_IMAGE=/cvmfs/.../el9-image ./probe-remote.sh ...
 if [ "$#" -eq 0 ]; then
     echo "skipped (no directories given)"
 elif ! have apptainer && ! have singularity; then
     echo "skipped (no apptainer)"
 else
     APP=$(command -v apptainer || command -v singularity)
+
+    img="$PROBE_AL9_IMAGE"
+    if [ -z "$img" ]; then
+        # Prefer a local unpacked image over anything needing the network.
+        for cand in \
+            /cvmfs/singularity.opensciencegrid.org/fermilab/fnal-wn-el9:latest \
+            /cvmfs/singularity.opensciencegrid.org/almalinux/almalinux:9 \
+            /cvmfs/unpacked.cern.ch/registry.hub.docker.com/almalinux:9
+        do
+            [ -e "$cand" ] && { img="$cand"; break; }
+        done
+    fi
+    [ -z "$img" ] && img="docker://almalinux:9"
+    echo "image: $img"
+    case "$img" in
+        docker://*) echo "  (pulled by apptainer itself — no Docker, no root)" ;;
+        *)          echo "  (local unpacked image — no network needed)" ;;
+    esac
+
     binds=""
     for d in "$@"; do [ -d "$d" ] && binds="$binds -B $d:$d:ro"; done
     first=$(find "$1" -maxdepth 2 -type f -perm -u+x 2>/dev/null | head -1)
     if [ -z "$first" ]; then
         echo "skipped (no executable found to test)"
     else
-        echo "testing: ldd $first  inside docker://almalinux:9"
+        echo "testing: ldd $first"
         # shellcheck disable=SC2086
-        "$APP" exec $binds docker://almalinux:9 ldd "$first" 2>&1 | grep -E 'not found|=>' | head -12
-        echo "(any 'not found' above is what an AL9 image would need compat packages for)"
+        if ! "$APP" exec $binds "$img" ldd "$first" 2>&1 | grep -E 'not found|=>' | head -14; then
+            echo "  (could not run — see the error above; if it is a pull failure,"
+            echo "   re-run with PROBE_AL9_IMAGE pointing at a local image)"
+        fi
+        echo
+        echo "  Any 'not found' is a library an AL9-based image would have to supply."
+        echo "  Usually fixable: libcrypt.so.1 -> libxcrypt-compat, libssl.so.10 ->"
+        echo "  compat-openssl11, libtinfo.so.5 -> ncurses-compat-libs. If the list is"
+        echo "  short and all compat-shaped, AL9 wins. If it is long or exotic, SL7."
     fi
 fi
 

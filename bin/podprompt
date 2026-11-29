@@ -1337,7 +1337,14 @@ run_apptainer() {
     # stored credentials. A scratch directory stands in for it, and only the
     # specific config directories PodPrompt actually needs are bound onto it,
     # which is the same arrangement the docker path already has.
-    local chome="/opt/podprompt-home"
+    # Container-side mount points. Overridable because whether apptainer can
+    # CREATE a bind point that does not already exist in the image depends on
+    # the image and on whether underlay/overlay is available — a read-only
+    # unpacked CVMFS image may refuse, and the symptom is a FATAL about the
+    # command not existing rather than about the bind. Pointing these at
+    # directories the image already has is then the fix, with no code change.
+    local chome="${PODPROMPT_CHOME:-/opt/podprompt-home}"
+    local cprefix="${PODPROMPT_CPREFIX:-/opt/podprompt}"
     local hostchome="$PODPROMPT_STATE_DIR/apptainer-home"
 
     # Apptainer refuses to bind a source that does not exist, where docker's -v
@@ -1393,12 +1400,11 @@ run_apptainer() {
         echo "Remove it, or set PODPROMPT_SOCKET_DIR to somewhere you own." >&2
         exit 1
     fi
-    local csock="/opt/podprompt-sockets"
+    local csock="${PODPROMPT_CSOCK:-/opt/podprompt-sockets}"
 
     local -a binds=(
-        -B "$prefix:/opt/podprompt:ro"
+        -B "$prefix:$cprefix:ro"
         -B "$hostsock:$csock"
-        -B "$hostchome:$chome"
         -B "$CONFIG_DIR:$chome/.claude"
         -B "$OPENCODE_CONFIG_DIR:$chome/.config/opencode"
         -B "$OPENCODE_DATA_DIR:$chome/.local/share/opencode"
@@ -1437,15 +1443,21 @@ run_apptainer() {
     # IPC namespaces, --cleanenv) and --no-home keeps the real home out. A
     # clean environment is also why no LD_LIBRARY_PATH from the invoking
     # shell — a UPS-set-up one, say — can reach the agent's runtime.
-    local -a opts=(--containall --no-home --pwd "$WORKSPACE_PATH")
+    # --home rather than --no-home plus `--env HOME=`: apptainer translates
+    # --env HOME into APPTAINERENV_HOME and then REFUSES it outright
+    # ("Overriding HOME environment variable ... is not permitted"), because
+    # $HOME is its own to manage. --home SRC:DEST is the supported form — it
+    # binds SRC at DEST and sets HOME=DEST in one move, and it supersedes
+    # --no-home, which would contradict it. The real home is still never
+    # mounted: --containall sees to that.
+    local -a opts=(--containall --home "$hostchome:$chome" --pwd "$WORKSPACE_PATH")
 
     # There is no network namespace available unprivileged, so a TCP listener
     # would sit on the host's own stack where every other user on the node can
     # reach it with no authentication. Unix sockets are not an option here,
     # they are the requirement; listen.mjs refuses tcp under Apptainer anyway.
     local -a envs=(
-        --env "HOME=$chome"
-        --env "PATH=/opt/podprompt/bin:/usr/local/bin:/usr/bin:/bin"
+        --env "PATH=$cprefix/bin:/usr/local/bin:/usr/bin:/bin"
         --env "CLAUDE_CONFIG_DIR=$chome/.claude"
         --env "PODPROMPT_LISTEN=unix"
         --env "VIEWER_PORT=$VIEWER_PORT"
@@ -1491,7 +1503,7 @@ run_apptainer() {
     done
 
     local -a cmd=("$app" exec "${opts[@]}" "${binds[@]}" "${envs[@]}"
-                  "$image" /opt/podprompt/bin/start-viewer.sh)
+                  "$image" "$cprefix/bin/start-viewer.sh")
 
     if [ "$DRY_RUN" = 1 ]; then
         printf '%q ' "${cmd[@]}"

@@ -1,0 +1,67 @@
+{
+  "comment": [
+    "The control-plane guard's decision table, shared by origin-guard.test.mjs",
+    "(which tests origin-guard.mjs) and origin_guard_test.py (which tests the",
+    "Python mirror in server.py). Two implementations of one rule drift unless",
+    "something forces them together; this file is that something.",
+    "",
+    "ports are the viewer/driver pair the guard is configured with. Each case is",
+    "[host, origin, expected, why] where a null origin means the header is",
+    "absent, and expected is true when the request must be ACCEPTED.",
+    "",
+    "Add a case here, not in one language's test."
+  ],
+  "ports": [7843, 7844],
+  "extraOrigins": [],
+  "cases": [
+    ["localhost:7844", "https://evil.com", false, "the attack this exists for: a hostile page's simple POST, which never preflights"],
+    ["localhost:7844", "http://evil.com", false, "plain http is no better"],
+    ["localhost:7844", "http://evil.com:7843", false, "borrowing our port number does not make it our origin"],
+    ["localhost:7844", "http://localhost.evil.com", false, "a suffix that merely starts with our hostname"],
+
+    ["localhost:7844", "http://localhost:7843", true, "the viewer page talking to the driver"],
+    ["localhost:7843", "http://localhost:7843", true, "the viewer page talking to its own server"],
+    ["localhost:7844", "http://localhost:7844", true, "either port may legitimately serve the page"],
+    ["127.0.0.1:7844", "http://127.0.0.1:7843", true, "the dotted-quad spelling of the same thing"],
+    ["[::1]:7844", "http://[::1]:7843", true, "IPv6 loopback"],
+    ["LOCALHOST:7844", "http://LOCALHOST:7843", true, "hostnames are case-insensitive"],
+
+    ["localhost:7844", "http://localhost:3000", false, "another local service's page is not us"],
+    ["localhost:7844", "http://localhost", false, "port 80 is not one of ours"],
+    ["localhost:7844", "http://127.0.0.1:3000", false, "nor on the dotted-quad spelling"],
+
+    ["127.0.0.1:7843", null, true, "driver.mjs posting to server.py sends no Origin"],
+    ["127.0.0.1:7844", null, true, "the OpenCode plugin likewise"],
+    ["localhost:7843", "", true, "an empty Origin is absent, not a value"],
+    ["localhost:7844", "null", false, "the literal 'null' origin is a sandboxed iframe or file://, not an absent header"],
+
+    ["evil.com:7844", null, false, "DNS rebinding, caught on Host alone"],
+    ["evil.com:7844", "http://localhost:7843", false, "rebinding is not excused by a good-looking Origin"],
+    ["evil.com", null, false, "rebinding without a port"],
+    [null, "http://localhost:7843", false, "HTTP/1.1 requires Host; its absence is a hand-rolled client"],
+    ["", "http://localhost:7843", false, "an empty Host is no Host"],
+
+    ["localhost:7844", "http://localhost:99999", false, "an out-of-range port is rejected, not crashed on"],
+    ["localhost:7844", "http://user:pw@evil.com", false, "userinfo does not smuggle a host past the check"],
+    ["localhost:7844", "file:///etc/passwd", false, "non-http schemes are rejected"],
+    ["localhost:7844", "chrome-extension://abcdef", false, "extension origins are rejected"],
+    ["localhost:7844", "not a url", false, "unparseable origins are rejected, not ignored"],
+    ["::1:7844", null, false, "an unbracketed IPv6 Host is malformed and is not guessed at"],
+    ["[::1:7844", null, false, "an unterminated bracket is malformed"]
+  ],
+  "extraOriginCases": {
+    "comment": "PODPROMPT_ALLOWED_ORIGINS, the reverse-proxy/named-tunnel escape hatch.",
+    "extraOrigins": ["https://pods.example.org", "http://tunnel.local:8080", "http://plain.example.org"],
+    "cases": [
+      ["pods.example.org", "https://pods.example.org", true, "a configured origin is accepted"],
+      ["tunnel.local:8080", "http://tunnel.local:8080", true, "including one carrying a port"],
+      ["pods.example.org", "https://other.example.org", false, "an unconfigured origin is still rejected"],
+      ["pods.example.org", null, true, "a configured hostname is accepted in Host"],
+      ["localhost:7844", "http://localhost:7843", true, "configuring extras does not revoke loopback"],
+
+      ["plain.example.org", "http://plain.example.org:80", true, "a default port is not part of an origin: :80 matches a config without it"],
+      ["pods.example.org", "https://pods.example.org:443", true, "the same for https and :443"],
+      ["pods.example.org", "https://pods.example.org:8443", false, "a NON-default port is part of the origin and must not match"]
+    ]
+  }
+}

@@ -30,12 +30,16 @@
 // "ask". If that document is missing, these tools still work -- they just
 // stop asking, which is why the driver logs loudly when it cannot write it.
 
-// Injected by driver.mjs when it spawns `opencode serve`. The token is
-// minted per driver start and never written to disk, so it rotates on every
-// restart. It identifies this plugin as a local-realm caller; see PD10 for
-// why the driver's routes need that at all.
+// Injected by driver.mjs when it spawns `opencode serve`. Its presence is
+// also what switches this plugin on at all, so the user's own OpenCode is
+// unaffected by a file PodPrompt put in their config directory.
+//
+// A PODPROMPT_TOKEN was sent alongside this as X-PodPrompt-Token. It is gone:
+// the driver never verified it, and could not usefully have done so, since the
+// agent shares this process's uid and would read it from /proc. The driver
+// authenticates by Origin/Host instead, which this caller passes by sending no
+// Origin at all — see origin-guard.mjs.
 const DRIVER_URL = process.env.PODPROMPT_DRIVER_URL || "http://127.0.0.1:7844"
-const TOKEN = process.env.PODPROMPT_TOKEN || ""
 
 type Receipt = {
   ok: boolean
@@ -50,7 +54,6 @@ type Receipt = {
 
 async function driverFetch(path: string, init?: RequestInit) {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
-  if (TOKEN) headers["X-PodPrompt-Token"] = TOKEN
   const res = await fetch(`${DRIVER_URL}${path}`, {
     ...init,
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },

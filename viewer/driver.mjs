@@ -104,6 +104,7 @@ import { createExpectations } from "./expectations.mjs";
 import {
   CATEGORY, NO_RETRY, classifyFailure, nextAttemptAt, createLimitRegistry,
 } from "./limits.mjs";
+import { createGuard, parseExtraOrigins } from "./origin-guard.mjs";
 
 function parseArgs(argv) {
   const args = {
@@ -130,6 +131,14 @@ const PODPROMPT_STATE_DIR = process.env.PODPROMPT_STATE_DIR
   || nodePath.join(os.homedir(), ".local", "state", "podprompt");
 const VIEWER_MESSAGE_URL = `http://127.0.0.1:${args.viewerPort}/message`;
 const VIEWER_STATUS_URL = `http://127.0.0.1:${args.viewerPort}/status`;
+
+// Who may drive the control plane. Both ports are allowed as an origin because
+// the page can be served from either in principle; see origin-guard.mjs for
+// what this does and does not defend against.
+const guard = createGuard({
+  ports: [args.port, args.viewerPort],
+  extraOrigins: parseExtraOrigins(process.env.PODPROMPT_ALLOWED_ORIGINS),
+});
 
 function nowIso() {
   return new Date().toISOString();
@@ -508,14 +517,18 @@ function noteRateLimitInfo(backendId, info) {
 // OpenCode protects its API with HTTP Basic auth. The username is always
 // "opencode" and only the password can be set. Left unset, the server mints a
 // fresh one per start and PRINTS it — which nothing here could read back — so
-// one is generated and injected instead, exactly as PODPROMPT_TOKEN is for
-// the plugin.
+// one is generated and injected instead.
 //
 // Per process, never persisted: it only has to outlive the child it guards,
 // and a password on disk is a password to leak.
 //
-// Defined up here rather than beside PODPROMPT_TOKEN because the backend map
-// below closes over it, and a `const` is not hoisted into use.
+// Unlike the PODPROMPT_TOKEN that used to sit beside this (see where
+// spawnOpencode builds its env), this password is genuinely CHECKED — by
+// `opencode serve`, on every request the driver makes to it. That is the
+// difference between a credential and a decoration.
+//
+// Defined up here rather than nearer its use because the backend map below
+// closes over it, and a `const` is not hoisted into use.
 const OPENCODE_SERVER_PASSWORD = randomUUID();
 
 // One constant for the binary, so the day its name changes there is a single
@@ -3167,11 +3180,18 @@ function nextRestartDelayMs() {
   return Math.min(OPENCODE_BACKOFF_BASE_MS * 2 ** (restartAttempts - 1), OPENCODE_BACKOFF_CEILING_MS);
 }
 
-// Minted per driver start, never written to disk, rotating on every restart.
-// It is how the OpenCode plugin identifies itself as a local-realm caller —
-// see PD10: the driver's routes are otherwise reachable by anything in the
-// container, including the agents those routes are meant to restrain.
-const PODPROMPT_TOKEN = randomUUID();
+// PODPROMPT_TOKEN was minted here, injected into `opencode serve`, and sent by
+// the plugin as X-PodPrompt-Token. It is gone because THE DRIVER NEVER READ
+// IT: those were its only two occurrences, so it authenticated nothing while
+// reading, to anyone skimming, like it did.
+//
+// Nor could completing it have helped. Its comment claimed it identified the
+// plugin "as a local-realm caller" against agents the routes are "meant to
+// restrain" — but the agent runs as this process's uid and would read the
+// token straight out of /proc/<opencode-pid>/environ. It could only ever have
+// deterred a careless agent, at the price of a credential that looked like a
+// boundary and was not. Identity for cross-realm peers belongs in the message
+// envelope, not on the listener; see design/auth.md §9.
 
 // OpenCode only auto-discovers plugins from its own plugin directories —
 // verified live (1.18.30): a plugin listed in the config `plugin` array is
@@ -3277,7 +3297,6 @@ function spawnOpencode() {
       // registers nothing, which is what keeps the user's own OpenCode
       // unaffected by a file PodPrompt put in their config directory.
       PODPROMPT_DRIVER_URL: `http://127.0.0.1:${args.port}`,
-      PODPROMPT_TOKEN,
       // Declares podprompt-message/-delegate as "ask" and points at the
       // messaging instructions. MERGES with the user's config; see
       // writeOpencodeConfigDoc.
@@ -4243,10 +4262,10 @@ function resolveTurnWaiters(sessionId, outcome, turnId = null) {
 }
 
 // ── HTTP server ──────────────────────────────────────────────────────────────
-function sendCors(res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+function sendCors(res, req) {
+  for (const [name, value] of Object.entries(guard.corsHeadersFor(req))) {
+    res.setHeader(name, value);
+  }
 }
 
 function readBody(req) {
@@ -4264,36 +4283,53 @@ function readBody(req) {
   });
 }
 
-// §11 — PD10 is DEFERRED, against a named condition rather than a queue
-// position: it is required before the first non-local realm becomes
-// reachable, and not before. Verified in code, not assumed — KNOWN_REALMS
-// rejects any non-local realm, authorizeDelivery refuses unless BOTH ends are
-// LOCAL_REALM, and toolMessage returns realm-unreachable. There is exactly
-// one principal today, so authenticating would be distinguishing nothing from
-// nothing.
+// §11 — PD10, discharged. See design/auth.md.
 //
-// This stub exists so that deferring stays cheap. The expensive part of the
-// retrofit is not the token; it is re-deciding, route by route, which of ~30
-// handlers is control plane and which is agent plane. That judgement is
-// cheapest while a route is being written, so every route added by §9 and §10
-// is classified NOW by routing through here. Turning it on later is a change
-// in this one function instead of an audit of thirty.
+// PD10 deferred this against "the first non-local realm", reasoning that one
+// principal means authenticating distinguishes nothing from nothing. The
+// condition fired through a different door: not a non-local realm, a non-local
+// CLIENT. A web page is a second principal and always was, with no remote
+// deployment involved — ACAO:* plus no Origin check let any open tab POST
+// /prompt and read the reply.
 //
-// Note what it cannot buy even then: agent Bash runs as the same uid as this
-// process, so any container-local secret is readable from /proc. A token
-// raises the bar against a confused agent and does nothing against a
-// determined one. A real boundary needs uid separation — see §11.
-// eslint-disable-next-line no-unused-vars
-function requireControl(req) {
-  return true;
-}
-
+// The old stub was `return true` and was applied PER ROUTE, which is how 20 of
+// the 27 POST routes — including /prompt, /permission-response, /auto-approve
+// and /delegate — ended up never calling it at all. So the guard now runs ONCE
+// here, before routing, and the exemptions are named. A scheme whose failure
+// mode is "silently unauthenticated" fails that way again; this one's failure
+// mode is "a route stops working", which gets noticed.
+//
+// What it cannot buy is unchanged and worth restating: agent Bash runs as the
+// same uid as this process, so no secret here is hidden from it, and no header
+// check restrains it. A real boundary there needs uid separation.
+//
+// There is deliberately NO exemption list. An earlier draft of this carried
+// one, on the assumption that the server-to-server callers (server.py, the
+// OpenCode plugin) would need routes opened for them. They do not: a client
+// that sends no Origin at all is allowed — see origin-guard.mjs on why a
+// hostile page cannot produce that — so every non-browser caller passes the
+// same check the browser does, and the guard stays uniform. If a route ever
+// does need exempting, exempt it HERE, visibly, rather than by not calling the
+// guard: that is precisely how the old stub rotted.
 const server = createServer(async (req, res) => {
-  sendCors(res);
+  sendCors(res, req);
 
   if (req.method === "OPTIONS") {
+    // A preflight for a disallowed origin gets no Allow-Origin header (see
+    // corsHeadersFor), so the browser refuses to send the real request. There
+    // is nothing to leak in a 204 and nothing to gain by varying it.
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  const principal = guard.authenticate(req);
+  if (!principal) {
+    // Deliberately before any body read, route match, or side effect: the
+    // request that must not get through is a SIMPLE cross-origin POST, which
+    // never preflights, so this is the only place it can be stopped.
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "forbidden" }));
     return;
   }
 
@@ -4473,7 +4509,6 @@ const server = createServer(async (req, res) => {
   //
   // Their GUARDS differ, which is most of why they are separate routes.
   if (req.method === "POST" && (path === "/keep-session" || path === "/detach-session")) {
-    requireControl(req);
     const detaching = path === "/detach-session";
     let body;
     try {
@@ -5173,7 +5208,6 @@ const server = createServer(async (req, res) => {
   // preference is durable and keyed by session id on its own, so it can be
   // set before any state exists without pinning cwd or backend.
   if (req.method === "POST" && path === "/auto-deliver") {
-    requireControl(req);
     let body;
     try {
       body = await readBody(req);
@@ -5203,13 +5237,12 @@ const server = createServer(async (req, res) => {
   // §10. Replaces /chains, /pause, /extend-chain and /budget-preset. Four
   // routes became three, and the three take one number between them.
   //
-  // §11: PD10 is deferred against a condition (the first non-local realm),
-  // not postponed indefinitely — but these are still the routes it would
-  // matter most for, since an agent that can POST its own lift has switched
-  // off its own governor. They are classified NOW via requireControl() so
-  // enabling it later is a change in one function rather than an audit.
+  // §11: these are the routes PD10 mattered most for, since an agent that can
+  // POST its own lift has switched off its own governor. They are now covered
+  // by the guard that runs before routing — which stops a web page, and does
+  // NOT stop the agent, whose Bash runs as this process's own uid. That gap is
+  // uid separation's to close, not this guard's.
   if (req.method === "GET" && path === "/autonomy") {
-    requireControl(req);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(autonomySnapshot()));
     return;
@@ -5226,7 +5259,6 @@ const server = createServer(async (req, res) => {
   // retires the polling trap AD1 had to warn about: nothing about presence
   // is reported by the browser any more.
   if (req.method === "POST" && path === "/viewing") {
-    requireControl(req);
     let body;
     try {
       body = await readBody(req);
@@ -5251,7 +5283,6 @@ const server = createServer(async (req, res) => {
   // `until` is EPOCH MS resolved by the browser (AD5) — this process is
   // almost certainly on UTC and must never interpret a wall-clock time.
   if (req.method === "POST" && path === "/autonomy-cap") {
-    requireControl(req);
     // MD7: a cap action is the user directing the system. The counter reset
     // lives here; the release of parked mail is done explicitly below so its
     // count can be reported back, rather than twice via the helper.
@@ -5299,7 +5330,6 @@ const server = createServer(async (req, res) => {
   // running — the browser would have to guess and would miss any session
   // running a turn it did not start.
   if (req.method === "POST" && path === "/stop-all") {
-    requireControl(req);
     noteUserStopAction();   // MD7 — stop must not release parked mail
     let stopped = 0;
     for (const [sessionId, state] of sessions) {
@@ -6083,7 +6113,6 @@ const server = createServer(async (req, res) => {
   // are different enough that fat-fingering one for the other should not be
   // possible.
   if (req.method === "POST" && path === "/stop-subtree") {
-    requireControl(req);
     noteUserStopAction();   // MD7 — stop must not release parked mail
     let body;
     try {

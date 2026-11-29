@@ -60,6 +60,128 @@ from urllib.parse import parse_qs, urlparse
 
 VIEWER_HTML = Path(__file__).parent / "viewer.html"
 
+# ── Control-plane guard ─────────────────────────────────────────────────────────
+# A PYTHON MIRROR of viewer/origin-guard.mjs. The two must agree; the cases in
+# origin-guard.test.mjs are the specification for both, and a case added there
+# should be added here. Kept as a handful of module functions rather than an
+# import of anything, in the spirit of the rest of this file (stdlib only).
+#
+# Why this exists, briefly: this server used to send
+# `Access-Control-Allow-Origin: *` and check nothing, so any page the user had
+# open could read /events — every session's full transcript — and POST
+# /message to forge chat content into the UI. See design/auth.md.
+#
+# Why a MISSING Origin is allowed: a browser sets Origin on everything except a
+# same-origin GET/HEAD, and cannot suppress it (forbidden header name). A
+# hostile page is cross-origin by definition, so absence means either this
+# server's own page fetching /events and /config, or a non-browser caller —
+# driver.mjs posting to /message and /status. Rejecting those would break the
+# product without stopping an attacker. The other-local-user case is the
+# transport's job, not this check's.
+LOOPBACK_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
+ALLOWED_PORTS: set[str] = set()
+EXTRA_ORIGINS: set[str] = set()
+EXTRA_HOSTNAMES: set[str] = set()
+
+
+def _split_host_header(value):
+    """(hostname, port) from a Host header, or None if it is not well formed."""
+    if not value:
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    if s.startswith("["):                       # [::1] or [::1]:7843
+        end = s.find("]")
+        if end == -1:
+            return None
+        rest = s[end + 1:]
+        if rest and not rest.startswith(":"):
+            return None
+        return (s[1:end].lower(), rest[1:])
+    if ":" not in s:
+        return (s.lower(), "")
+    head, _, tail = s.partition(":")
+    if ":" in tail:                             # unbracketed IPv6 is not a legal Host
+        return None
+    return (head.lower(), tail)
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _parse_origin(value):
+    """(hostname, port, origin) from an Origin header, or None if unusable.
+
+    The literal string "null" is a REAL origin — sandboxed iframes and file://
+    documents send it — and must not be confused with an absent header.
+
+    The origin is rebuilt from the normalized parts rather than taken from
+    netloc, so this agrees with the WHATWG URL semantics that origin-guard.mjs
+    gets for free from `new URL().origin`: a DEFAULT PORT IS NOT PART OF AN
+    ORIGIN (http://x and http://x:80 are the same origin), and userinfo is not
+    either. Reading netloc verbatim diverged on both counts — caught by the
+    shared table in origin-guard-cases.json, which is what it is for.
+    """
+    if value is None:
+        return None
+    s = value.strip()
+    if not s or s == "null":
+        return None
+    parsed = urlparse(s)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    hostname = hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None                             # out-of-range port; URL() throws too
+    if port is not None and _DEFAULT_PORTS.get(parsed.scheme) == port:
+        port = None
+    port_s = str(port) if port is not None else ""
+    shown = f"[{hostname}]" if ":" in hostname else hostname
+    origin = f"{parsed.scheme}://{shown}" + (f":{port_s}" if port_s else "")
+    return (hostname, port_s, origin)
+
+
+def _origin_allowed(value):
+    if value is None or not value.strip():
+        return True                             # see the header comment
+    parsed = _parse_origin(value)
+    if parsed is None:
+        return False
+    hostname, port, origin = parsed
+    if origin in EXTRA_ORIGINS:
+        return True
+    if hostname not in LOOPBACK_HOSTNAMES:
+        return False
+    return port in ALLOWED_PORTS
+
+
+def _host_allowed(value):
+    # Anti-DNS-rebinding: a rebound evil.com resolves to 127.0.0.1 but the
+    # browser still sends "Host: evil.com". The port is deliberately not
+    # checked — which socket accepted the request is not the client's to say.
+    if value is None or not value.strip():
+        return False                            # HTTP/1.1 requires Host
+    parsed = _split_host_header(value)
+    if parsed is None:
+        return False
+    hostname, _port = parsed
+    return hostname in EXTRA_HOSTNAMES or hostname in LOOPBACK_HOSTNAMES
+
+
+def authenticate(headers):
+    """The single principal kind, or None. Mirrors origin-guard.mjs."""
+    if not _host_allowed(headers.get("Host")):
+        return None
+    if not _origin_allowed(headers.get("Origin")):
+        return None
+    return {"kind": "local"}
+
 # ── Per-session shared state ────────────────────────────────────────────────────
 # sessionId -> {"log": [...], "seeded": bool, "seeding": bool, "retry_scheduled": bool,
 #               "history_ids": set, "clients": [Queue, ...], "last_status": {type: payload}}
@@ -336,16 +458,46 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # Echo the caller's own origin rather than "*". A wildcard let any page
+        # read these responses; echoing restricts that to origins
+        # _origin_allowed() has just approved. Vary is unconditional — the body
+        # may be identical across origins but the headers are not, and a cache
+        # that missed that would hand one origin's grant to another.
+        origin = self.headers.get("Origin")
+        if origin and _origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
+    def guard(self):
+        """False (and a sent 403) when the caller may not be here.
+
+        Called FIRST in every do_* below, before any body is read, route
+        matched, or side effect taken: the request that must not get through is
+        a simple cross-origin POST, which never preflights, so this is the only
+        place it can be stopped. There is deliberately no exemption list — see
+        driver.mjs's guard for why none is needed.
+        """
+        if authenticate(self.headers) is not None:
+            return True
+        self.send_response(403)
+        self.send_header("Content-Type", "text/plain")
+        self.send_cors()
+        self.end_headers()
+        self.wfile.write(b"forbidden")
+        return False
+
     def do_OPTIONS(self):
+        # A preflight for a disallowed origin gets no Allow-Origin header, so
+        # the browser never sends the real request. Nothing to leak in a 204.
         self.send_response(204)
         self.send_cors()
         self.end_headers()
 
     def do_GET(self):
+        if not self.guard():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -509,6 +661,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if not self.guard():
+            return
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
@@ -664,6 +818,17 @@ def main():
                              "history on demand (default: 7844)")
     args = parser.parse_args()
     DRIVER_PORT = args.driver_port
+
+    # Both ports are valid origins: the page is served from this one and talks
+    # to the driver on the other, so either may appear in an Origin header.
+    ALLOWED_PORTS.update({str(args.port), str(args.driver_port)})
+    for raw in (os.environ.get("PODPROMPT_ALLOWED_ORIGINS") or "").split(","):
+        parsed = _parse_origin(raw.strip())
+        if parsed is None:
+            continue
+        hostname, _port, origin = parsed
+        EXTRA_ORIGINS.add(origin)
+        EXTRA_HOSTNAMES.add(hostname)
 
     # See the module docstring: 0.0.0.0 is required for Docker's -p publish to
     # work at all, and is scoped by that publish. Under --host-network there is

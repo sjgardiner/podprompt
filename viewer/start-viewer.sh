@@ -150,8 +150,14 @@ if [ "${PODPROMPT_LISTEN:-tcp}" = "unix" ]; then
     PODPROMPT_VIEWER_SOCKET="$_sockdir/viewer.sock"
     PODPROMPT_DRIVER_SOCKET="$_sockdir/driver.sock"
     export PODPROMPT_VIEWER_SOCKET PODPROMPT_DRIVER_SOCKET
+    # ssh runs on the HOST and can only open a host path. Under Apptainer the
+    # socket directory is bound to a fixed container path, so $_sockdir is not
+    # what the user must type — the launcher passes the host path here for the
+    # hint. Equal to $_sockdir everywhere else, so this costs nothing.
+    _hintdir="${PODPROMPT_SOCKET_HINT_DIR:-$_sockdir}"
     echo "[start-viewer] unix sockets in $_sockdir"
-    echo "[start-viewer] ssh -L ${VIEWER_PORT:-7843}:$PODPROMPT_VIEWER_SOCKET -L ${VIEWER_DRIVER_PORT:-7844}:$PODPROMPT_DRIVER_SOCKET <host>"
+    echo "[start-viewer] ssh -N -L ${VIEWER_PORT:-7843}:$_hintdir/viewer.sock -L ${VIEWER_DRIVER_PORT:-7844}:$_hintdir/driver.sock <host>"
+    echo "[start-viewer] then open http://localhost:${VIEWER_PORT:-7843}"
 fi
 
 # tee to the file when logging is available, otherwise just pass the stream

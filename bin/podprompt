@@ -194,6 +194,35 @@ INTERFACE OPTIONS (mutually exclusive; --viewer is the default):
                   Cannot be combined with --build, which always builds this
                   checkout's Dockerfile and tags it 'podprompt'.
 
+  --runtime R     Container runtime: docker (default) or apptainer.
+                  apptainer is for hosts where Docker is not an option —
+                  no daemon, no root, no admin — typically a shared HPC
+                  or lab login node. It runs a STOCK SL7 image (nothing
+                  is built) with a runtime prefix bound in; build that
+                  prefix first with tools/podprompt-runtime. Viewer only.
+                  Because no network namespace is available
+                  unprivileged, a TCP listener there would sit on the
+                  host's own stack where every other user on the node
+                  could drive it, so this mode always listens on unix
+                  sockets and prints the ssh -L line to reach them.
+                  "singularity" is accepted as a synonym.
+                  See design/containerization.md.
+
+  --mount SPEC    HOST[:CONTAINER][:ro|:rw] — an extra bind, repeatable.
+                  apptainer only. READ-ONLY unless :rw is given, which is
+                  the opposite of docker's -v and deliberate: on a shared
+                  lab filesystem the expensive mistake is an unintended
+                  write. Mounted at the same path inside unless CONTAINER
+                  says otherwise, because UPS products and their setup
+                  scripts hardcode absolute paths. Nothing beyond the
+                  workspace and PodPrompt's own config directories is
+                  mounted without this flag — /cvmfs included.
+
+  --dry-run       Print the command that would be run, and exit.
+                  apptainer only — see --runtime. Useful for seeing
+                  exactly which binds and environment a launch would get
+                  before letting an agent loose inside it.
+
   --host-network  Launch the container with Docker host networking
                   (--network host), sharing the host's network stack
                   instead of the default bridge network. Lets the
@@ -907,6 +936,14 @@ DO_BUILD=0               # --build, deferred until every argument is known
 HOST_NETWORK=0
 PASSTHROUGH_ARGS=()
 EXTRA_ENV_ARGS=()   # built from repeated --env NAME / --env NAME=VALUE flags
+
+# Which container runtime. docker is the default and its path through this
+# script is untouched. apptainer exists for hosts where Docker is not an option
+# — no daemon, no root, no admin — which in practice means a shared HPC or lab
+# login node. See design/containerization.md.
+RUNTIME="docker"
+MOUNT_SPECS=()      # repeated --mount HOST[:CONTAINER][:ro], apptainer only
+DRY_RUN=0           # --dry-run: print the command instead of running it
 while [ $# -gt 0 ]; do
     case "$1" in
         --help|-h)
@@ -986,6 +1023,40 @@ while [ $# -gt 0 ]; do
             ;;
         --host-network)
             HOST_NETWORK=1
+            shift
+            ;;
+        --runtime)
+            case "$2" in
+                docker|apptainer) RUNTIME="$2" ;;
+                singularity)
+                    # Same program, older name. Accepted so nobody has to learn
+                    # which one their site installed.
+                    RUNTIME="apptainer" ;;
+                *)
+                    echo "Error: --runtime must be docker or apptainer (got '${2:-}')." >&2
+                    exit 1 ;;
+            esac
+            shift 2
+            ;;
+        --mount)
+            if [ -z "${2:-}" ]; then
+                echo "Error: --mount needs HOST[:CONTAINER][:ro] ." >&2
+                exit 1
+            fi
+            case "$2" in
+                /*) ;;
+                *)
+                    # A relative path would be resolved against whatever the
+                    # container thinks its cwd is, which is not what anyone
+                    # means by --mount.
+                    echo "Error: --mount path '$2' must be absolute." >&2
+                    exit 1 ;;
+            esac
+            MOUNT_SPECS+=("$2")
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
             shift
             ;;
         --env)
@@ -1089,7 +1160,27 @@ fi
 # the cwd is $HOME or an ancestor of it. That covers $HOME, /, /home and
 # /Users, and nothing a real project directory would ever match.
 WORKSPACE_PATH="$(pwd)"
-require_image
+
+# Flags that only mean something under one runtime are refused under the other
+# rather than ignored. A silently-dropped --mount would be the worst kind of
+# wrong here: the launch appears to work and the agent simply cannot see what
+# you told it to mount.
+if [ "$RUNTIME" != "apptainer" ]; then
+    if [ "${#MOUNT_SPECS[@]}" -gt 0 ]; then
+        echo "Error: --mount is apptainer only (docker mounts the workspace and nothing else)." >&2
+        echo "Did you mean --runtime apptainer?" >&2
+        exit 1
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "Error: --dry-run is apptainer only." >&2
+        exit 1
+    fi
+fi
+
+# The label check is a docker-image check (docker inspect). Apptainer runs a
+# stock SL7 image nobody here built, so there is no label to look for and
+# nothing this would protect; its own preflight is in run_apptainer below.
+[ "$RUNTIME" = "docker" ] && require_image
 
 workspace_is_too_broad() {
     [ "$WORKSPACE_PATH" = "/" ] && return 0
@@ -1124,7 +1215,14 @@ fi
 
 # Always say what is being mounted. The cwd is an implicit argument to this
 # command, so it should never be a guess.
-echo "Workspace: $WORKSPACE_PATH → /workspace"
+# Apptainer mounts at the SAME path rather than remapping to /workspace: UPS
+# products and their setup scripts hardcode absolute paths, and a remap breaks
+# the software this runtime exists to run.
+if [ "$RUNTIME" = "apptainer" ]; then
+    echo "Workspace: $WORKSPACE_PATH (same path inside)"
+else
+    echo "Workspace: $WORKSPACE_PATH → /workspace"
+fi
 
 # Resolve provider-specific settings
 if [ "$PROVIDER" = "litellm" ]; then
@@ -1186,6 +1284,213 @@ else
     EFFECTIVE_MODEL=""
     EFFECTIVE_SMALL_MODEL=""
     echo "Using claude.ai subscription (OAuth)."
+fi
+
+# ── Apptainer ─────────────────────────────────────────────────────────────────
+# A separate path rather than a flag sprinkled through the docker one, because
+# almost nothing is shared: no daemon, no image to build, no -p publish, no
+# container name to reap, and a DIFFERENT DEFAULT SECURITY POSTURE that has to
+# be undone rather than configured. See design/containerization.md.
+run_apptainer() {
+    local app
+    app="$(command -v apptainer || command -v singularity || true)"
+    [ -n "$app" ] || { echo "Error: neither apptainer nor singularity is on PATH." >&2; exit 1; }
+
+    if [ "$VIEWER_ENABLED" != 1 ]; then
+        # The TUI interfaces assume a terminal attached to a container this
+        # script owns. Nothing stops that working here, but it is untested and
+        # the whole point of this runtime is the remote viewer.
+        echo "Error: --runtime apptainer supports the viewer only (not --claude/--opencode)." >&2
+        exit 1
+    fi
+
+    # The image: a stock SL7 container, not something this repo builds. On a
+    # Fermilab node the unpacked CVMFS copy needs no network and no pull.
+    local image="${PODPROMPT_SL7_IMAGE:-}"
+    [ "$IMAGE_EXPLICIT" = 1 ] && image="$IMAGE_NAME"
+    if [ -z "$image" ]; then
+        local candidate
+        for candidate in \
+            /cvmfs/singularity.opensciencegrid.org/fermilab/fnal-wn-sl7:latest \
+            /cvmfs/singularity.opensciencegrid.org/fermilab/fnal-wn-sl7
+        do
+            [ -e "$candidate" ] && { image="$candidate"; break; }
+        done
+    fi
+    if [ -z "$image" ]; then
+        echo "Error: no SL7 image found. Pass --image PATH, or set PODPROMPT_SL7_IMAGE." >&2
+        echo "On a Fermilab node this is usually under /cvmfs/singularity.opensciencegrid.org/." >&2
+        exit 1
+    fi
+
+    # The runtime prefix holds everything the agent runs; the image supplies
+    # only libc and the libraries ROOT/LArSoft link against.
+    local prefix="${PODPROMPT_RUNTIME:-$PODPROMPT_DATA_DIR/runtime}"
+    if [ ! -x "$prefix/bin/start-viewer.sh" ]; then
+        echo "Error: no runtime prefix at $prefix." >&2
+        echo "Build one first:  $REPO_DIR/tools/podprompt-runtime $prefix" >&2
+        echo "(or set PODPROMPT_RUNTIME to an existing prefix)" >&2
+        exit 1
+    fi
+
+    # $HOME is NOT bound as a unit — that would hand the agent ~/.ssh and any
+    # stored credentials. A scratch directory stands in for it, and only the
+    # specific config directories PodPrompt actually needs are bound onto it,
+    # which is the same arrangement the docker path already has.
+    local chome="/opt/podprompt-home"
+    local hostchome="$PODPROMPT_STATE_DIR/apptainer-home"
+    mkdir -p "$hostchome" || exit 1
+
+    # THE SOCKETS MUST LIVE ON THE HOST. --containall gives the container a
+    # private /tmp, so a socket created inside it would be invisible to the
+    # host — and therefore to `ssh -L`, which is the only way the browser ever
+    # reaches this. Resolved here, created here, bound in.
+    #
+    # Bound to a fixed container path rather than identity-mapped, because the
+    # usual host path IS under /tmp and binding onto a path that --containall
+    # has just replaced with a tmpfs is asking for an ordering argument with
+    # the runtime. The host path is what goes in the ssh line; see
+    # PODPROMPT_SOCKET_HINT_DIR below.
+    local hostsock="${PODPROMPT_SOCKET_DIR:-}"
+    if [ -z "$hostsock" ]; then
+        if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ]; then
+            hostsock="$XDG_RUNTIME_DIR/podprompt"
+        else
+            # systemd-logind deletes /run/user/$UID at last logout and this
+            # runs detached under tmux, so /tmp is the durable choice. See
+            # design/auth.md §4.6.
+            hostsock="/tmp/podprompt-$(id -u)"
+        fi
+    fi
+    mkdir -p "$hostsock" || exit 1
+    chmod 700 "$hostsock" || exit 1
+    # The /tmp fallback is world-writable, so a directory already sitting there
+    # may be someone else's — and putting our sockets inside it would hand them
+    # the control plane. Ownership is the check that matters; mode alone passes
+    # on a 0700 directory owned by another user.
+    local sockowner
+    sockowner="$(stat -c '%u' "$hostsock" 2>/dev/null || echo "")"
+    if [ -n "$sockowner" ] && [ "$sockowner" != "$(id -u)" ]; then
+        echo "Error: socket directory $hostsock is owned by uid $sockowner, not $(id -u)." >&2
+        echo "Remove it, or set PODPROMPT_SOCKET_DIR to somewhere you own." >&2
+        exit 1
+    fi
+    local csock="/opt/podprompt-sockets"
+
+    local -a binds=(
+        -B "$prefix:/opt/podprompt:ro"
+        -B "$hostsock:$csock"
+        -B "$hostchome:$chome"
+        -B "$CONFIG_DIR:$chome/.claude"
+        -B "$OPENCODE_CONFIG_DIR:$chome/.config/opencode"
+        -B "$OPENCODE_DATA_DIR:$chome/.local/share/opencode"
+        -B "$OPENCODE_STATE_DIR:$chome/.local/state/opencode"
+        -B "$OPENCODE_CACHE_DIR:$chome/.cache/opencode"
+        -B "$PODPROMPT_STATE_DIR:$chome/.local/state/podprompt"
+        -B "$WORKSPACE_PATH:$WORKSPACE_PATH"
+    )
+
+    # Opt-in mounts. Identity-mapped and READ-ONLY unless the spec says
+    # otherwise — the inverse of docker's -v, deliberately: on a shared lab
+    # filesystem the expensive mistake is an unintended write, and /cvmfs is
+    # read-only anyway.
+    local spec host target mode rest
+    for spec in ${MOUNT_SPECS+"${MOUNT_SPECS[@]}"}; do
+        host="${spec%%:*}"
+        rest="${spec#"$host"}"
+        rest="${rest#:}"
+        case "$rest" in
+            ""|ro)   target="$host"; mode="ro" ;;
+            rw)      target="$host"; mode="rw" ;;
+            *:ro)    target="${rest%:ro}"; mode="ro" ;;
+            *:rw)    target="${rest%:rw}"; mode="rw" ;;
+            *)       target="$rest";  mode="ro" ;;
+        esac
+        if [ ! -e "$host" ]; then
+            echo "Error: --mount source '$host' does not exist." >&2
+            exit 1
+        fi
+        binds+=(-B "$host:$target:$mode")
+    done
+
+    # Apptainer's defaults are the INVERSE of docker's: $HOME, /tmp, the cwd,
+    # the host PID namespace and the whole environment are inherited unless
+    # told otherwise. --containall turns all of that off (private /tmp, PID and
+    # IPC namespaces, --cleanenv) and --no-home keeps the real home out. A
+    # clean environment is also why no LD_LIBRARY_PATH from the invoking
+    # shell — a UPS-set-up one, say — can reach the agent's runtime.
+    local -a opts=(--containall --no-home --pwd "$WORKSPACE_PATH")
+
+    # There is no network namespace available unprivileged, so a TCP listener
+    # would sit on the host's own stack where every other user on the node can
+    # reach it with no authentication. Unix sockets are not an option here,
+    # they are the requirement; listen.mjs refuses tcp under Apptainer anyway.
+    local -a envs=(
+        --env "HOME=$chome"
+        --env "PATH=/opt/podprompt/bin:/usr/local/bin:/usr/bin:/bin"
+        --env "CLAUDE_CONFIG_DIR=$chome/.claude"
+        --env "PODPROMPT_LISTEN=unix"
+        --env "VIEWER_PORT=$VIEWER_PORT"
+        --env "VIEWER_DRIVER_PORT=$VIEWER_DRIVER_PORT"
+        --env "OPENCODE_PORT=$OPENCODE_PORT"
+        --env "HOST_WORKSPACE_PATH=$WORKSPACE_PATH"
+        --env "PODPROMPT_SOCKET_DIR=$csock"
+        # What start-viewer.sh should PRINT in its ssh line. The container path
+        # is meaningless to ssh, which runs on the host and can only open the
+        # host path.
+        --env "PODPROMPT_SOCKET_HINT_DIR=$hostsock"
+    )
+
+    # The same provider wiring the docker path builds, minus docker's -e form.
+    [ -n "$EFFECTIVE_TOKEN" ] && envs+=(--env "ANTHROPIC_AUTH_TOKEN=$EFFECTIVE_TOKEN")
+    [ -n "$EFFECTIVE_MODEL" ] && envs+=(--env "ANTHROPIC_MODEL=$EFFECTIVE_MODEL")
+    if [ "$PROVIDER" = "litellm" ] && [ -n "$EFFECTIVE_TOKEN" ]; then
+        envs+=(
+            --env "ANTHROPIC_BASE_URL=$EFFECTIVE_BASE_URL"
+            --env "DISABLE_NON_ESSENTIAL_MODEL_CALLS=1"
+            --env "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1"
+            --env "DISABLE_TELEMETRY=1"
+            --env "LITELLM_URL=$LITELLM_URL"
+            --env "LITELLM_API_KEY=$LITELLM_API_KEY"
+        )
+        [ -n "$EFFECTIVE_SMALL_MODEL" ] && envs+=(
+            --env "ANTHROPIC_DEFAULT_HAIKU_MODEL=$EFFECTIVE_SMALL_MODEL"
+            --env "ANTHROPIC_SMALL_FAST_MODEL=$EFFECTIVE_SMALL_MODEL"
+        )
+    fi
+
+    # --env NAME=VALUE arrives here as docker's own (-e NAME=VALUE) pairs.
+    local prev=""
+    local item
+    for item in ${EXTRA_ENV_ARGS+"${EXTRA_ENV_ARGS[@]}"}; do
+        if [ "$prev" = "-e" ]; then
+            case "$item" in
+                *=*) envs+=(--env "$item") ;;
+                *)   envs+=(--env "$item=${!item-}") ;;   # bare NAME: pass this shell's value
+            esac
+        fi
+        prev="$item"
+    done
+
+    local -a cmd=("$app" exec "${opts[@]}" "${binds[@]}" "${envs[@]}"
+                  "$image" /opt/podprompt/bin/start-viewer.sh)
+
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    echo "Runtime: apptainer"
+    echo "Image:   $image"
+    echo "Prefix:  $prefix"
+    echo "Sockets: unix (the ssh -L line is printed below once they exist)"
+    exec "${cmd[@]}"
+}
+
+if [ "$RUNTIME" = "apptainer" ]; then
+    run_apptainer
+    exit $?
 fi
 
 docker rm -f podprompt 2>/dev/null

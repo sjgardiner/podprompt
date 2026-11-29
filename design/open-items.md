@@ -17,12 +17,11 @@ port (exposed to exactly the user we are defending against) — it is routing
 plugin traffic through the in-process path Claude Code's tools already use,
 `driver.mjs`'s `deliver()`.
 
-**`bin/podprompt` cannot select socket mode.** Nothing sets
-`PODPROMPT_LISTEN=unix`; the only entry point is `start-viewer.sh` with the
-environment already set. Deliberate: the only runtime that needs it is
-Apptainer, and threading it through `docker run` would be wrong, since a socket
-inside a Docker container has no ssh hop to reach it. Lands with the Apptainer
-runtime.
+**~~`bin/podprompt` cannot select socket mode.~~** DONE — `--runtime
+apptainer` sets `PODPROMPT_LISTEN=unix`, resolves the socket directory on the
+HOST, and binds it in. It has to be the host's: `--containall` gives the
+container a private `/tmp`, so a socket created inside it would be invisible to
+`ssh -L`, which is the only way the browser ever reaches it.
 
 ## Standing invariants
 

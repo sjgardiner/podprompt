@@ -114,10 +114,22 @@ else
         echo "--- $d ---"
         if [ ! -d "$d" ]; then echo "  not a directory"; continue; fi
 
-        # Cap the survey: a handful of binaries answer the question, and a
-        # bin/ with 400 entries would bury it.
-        bins=$(find "$d" -maxdepth 2 -type f -perm -u+x 2>/dev/null | head -12)
-        if [ -z "$bins" ]; then echo "  no executables found"; continue; fi
+        # UPS nests deeply — products/<name>/<version>/<qualifier>/bin/<exe> is
+        # five levels before you reach anything executable — so a shallow
+        # search reports "nothing here" about a tree full of binaries. Look for
+        # bin/ directories first, which is both faster and more accurate than
+        # walking every file under a CVMFS repo.
+        bins=$(find "$d" -maxdepth 6 -type d -name bin 2>/dev/null | head -4 \
+               | while read -r bd; do
+                     find "$bd" -maxdepth 1 -type f -perm -u+x 2>/dev/null | head -4
+                 done)
+        [ -z "$bins" ] && bins=$(find "$d" -maxdepth 7 -type f -perm -u+x 2>/dev/null | head -8)
+        if [ -z "$bins" ]; then
+            echo "  no executables found under $d (searched 7 levels)"
+            echo "  is the repo actually mounted? autofs only shows what has been touched:"
+            echo "    ls $d  >/dev/null  then re-run"
+            continue
+        fi
 
         for b in $bins; do
             case "$(head -c 4 "$b" 2>/dev/null)" in

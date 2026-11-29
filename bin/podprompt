@@ -1363,12 +1363,20 @@ run_apptainer() {
     # PODPROMPT_SOCKET_HINT_DIR below.
     local hostsock="${PODPROMPT_SOCKET_DIR:-}"
     if [ -z "$hostsock" ]; then
-        if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ]; then
+        # $XDG_RUNTIME_DIR is used only when it will SURVIVE LOGOUT, which is
+        # not the same as existing. systemd-logind deletes /run/user/$UID when
+        # the user's last session ends unless lingering is enabled, and this
+        # runs detached under tmux precisely so you can log out — so on a node
+        # with Linger=no the sockets would be deleted from under a live
+        # session. Measured on the target node: the directory is there, 0700
+        # and correctly owned, and Linger=no. Existence was the wrong test.
+        if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ] \
+           && loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q '=yes'; then
             hostsock="$XDG_RUNTIME_DIR/podprompt"
         else
-            # systemd-logind deletes /run/user/$UID at last logout and this
-            # runs detached under tmux, so /tmp is the durable choice. See
-            # design/auth.md §4.6.
+            # Local, always present, and nobody tidies it away at logout. Its
+            # world-writability does not matter; the 0700 directory inside it
+            # is what is checked below.
             hostsock="/tmp/podprompt-$(id -u)"
         fi
     fi

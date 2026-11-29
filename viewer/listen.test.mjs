@@ -10,10 +10,13 @@
 //      directory they control — which would hand them the control plane, the
 //      exact thing the socket was chosen to prevent.
 //
-//   2. XDG_RUNTIME_DIR set but MISSING must fall through rather than be used.
-//      systemd-logind deletes /run/user/$UID at last logout, and PodPrompt on
-//      a remote node runs detached under tmux, so this is the normal state
-//      after disconnecting — not an exotic one.
+//   2. XDG_RUNTIME_DIR must NOT be preferred, even when it exists and is
+//      perfectly permissioned. logind deletes /run/user/$UID when the user's
+//      last session ends unless lingering is on, and PodPrompt runs detached
+//      under tmux precisely so the user can log out — so the sockets would be
+//      removed from under a live session. Measured on the target node: the
+//      directory is present, 0700, correctly owned, and Linger=no. Existence
+//      was the wrong test and this case is why.
 //
 // Real temp directories throughout: ownership and mode bits do not survive
 // being mocked, and they are the entire subject.
@@ -96,17 +99,15 @@ try {
     });
     check("...outranking XDG_RUNTIME_DIR", over.dir === "/custom/sock");
 
+    // XDG_RUNTIME_DIR is NOT used, even when it exists and looks perfect.
+    // logind deletes /run/user/$UID at last logout unless lingering is on, and
+    // this runs detached under tmux so the user CAN log out — the sockets
+    // would be removed from under a live session. Measured on the target node:
+    // present, 0700, correctly owned, Linger=no.
     const xdg = resolveSocketDir({ env: { XDG_RUNTIME_DIR: tmp }, uid });
-    check("an existing XDG_RUNTIME_DIR is used",
-      xdg.dir === nodePath.join(tmp, "podprompt"), xdg);
-
-    // THE logind case: the variable outlives the directory.
-    const stale = resolveSocketDir({
-      env: { XDG_RUNTIME_DIR: nodePath.join(tmp, "gone-at-logout") }, uid,
-    });
-    check("a set-but-missing XDG_RUNTIME_DIR falls through, it does not crash",
-      stale.dir === `/tmp/podprompt-${uid}`, stale);
-    check("...and reports the fallback", stale.source === "fallback");
+    check("an existing XDG_RUNTIME_DIR is NOT preferred — it may not survive logout",
+      xdg.dir === `/tmp/podprompt-${uid}`, xdg);
+    check("...and says it fell back", xdg.source === "fallback");
 
     const none = resolveSocketDir({ env: {}, uid });
     check("with nothing set, /tmp per-uid is used", none.dir === `/tmp/podprompt-${uid}`);

@@ -121,9 +121,14 @@ fi
 # world-writability is irrelevant: what matters is the 0700 directory inside
 # it, which is checked below.
 if [ "${PODPROMPT_LISTEN:-tcp}" = "unix" ]; then
+    # $XDG_RUNTIME_DIR only if it will SURVIVE LOGOUT, which is not the same as
+    # existing: logind deletes /run/user/$UID at last logout unless lingering
+    # is on, and this runs detached under tmux precisely so you can log out.
+    # Measured on the target node: present, 0700, correctly owned, Linger=no.
     if [ -n "$PODPROMPT_SOCKET_DIR" ]; then
         _sockdir="$PODPROMPT_SOCKET_DIR"
-    elif [ -n "$XDG_RUNTIME_DIR" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    elif [ -n "$XDG_RUNTIME_DIR" ] && [ -d "$XDG_RUNTIME_DIR" ] \
+         && loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q '=yes'; then
         _sockdir="$XDG_RUNTIME_DIR/podprompt"
     else
         _sockdir="/tmp/podprompt-$(id -u)"

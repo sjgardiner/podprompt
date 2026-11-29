@@ -81,14 +81,21 @@ export function resolveSocketDir({ env = process.env, uid } = {}) {
   const explicit = env.PODPROMPT_SOCKET_DIR;
   if (explicit) return { dir: explicit, source: "PODPROMPT_SOCKET_DIR" };
 
-  const xdg = env.XDG_RUNTIME_DIR;
-  // Set-but-missing is the logind-already-cleaned-up case. Falling through is
-  // the whole point: an existence check here is not belt-and-braces, it is the
-  // difference between starting and crashing on a detached node.
-  if (xdg && existsSync(xdg)) {
-    return { dir: nodePath.join(xdg, "podprompt"), source: "XDG_RUNTIME_DIR" };
-  }
-
+  // $XDG_RUNTIME_DIR is deliberately NOT consulted here, even though it exists
+  // and is correctly permissioned on exactly the hosts this runs on.
+  //
+  // logind deletes /run/user/$UID when the user's last login session ends
+  // unless lingering is enabled, and PodPrompt runs detached under tmux
+  // precisely so the user CAN log out — so on a Linger=no host the sockets
+  // would be deleted from under a live session. Measured on the target node:
+  // the directory is present, 0700, correctly owned, and Linger=no. Existence
+  // is the wrong test; persistence is the question.
+  //
+  // Answering it needs `loginctl`, which the shell callers (bin/podprompt and
+  // start-viewer.sh) run before this is ever reached — they pass the resolved
+  // path in. This function is the fallback for running driver.mjs by hand, so
+  // it takes the durable option rather than shelling out to re-derive one.
+  // Pass PODPROMPT_SOCKET_DIR to override.
   return { dir: `/tmp/podprompt-${uid}`, source: "fallback" };
 }
 

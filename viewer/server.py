@@ -46,8 +46,13 @@ sets PODPROMPT_BIND_ADDR=127.0.0.1 and this honours it.
 Open http://localhost:7843 (or whichever host port is mapped) in your browser.
 """
 
+import http.client
 import json
 import os
+import signal
+import socket
+import socketserver
+import sys
 import threading
 import time
 import urllib.parse
@@ -59,6 +64,19 @@ from queue import Empty, Queue
 from urllib.parse import parse_qs, urlparse
 
 VIEWER_HTML = Path(__file__).parent / "viewer.html"
+
+# ── Listen mode ─────────────────────────────────────────────────────────────────
+# "tcp" (default, unchanged) or "unix". See viewer/listen.mjs for why: a TCP
+# port has no owner, so on a shared host every other logged-in user can reach
+# it; a socket in a 0700 directory is refused by the kernel.
+#
+# The PATHS are not resolved here. start-viewer.sh works them out once and
+# exports them to this process and to driver.mjs, so the two cannot disagree
+# about where the sockets are — the same rule implemented twice in two
+# languages is how origin-guard's default-port handling drifted.
+LISTEN_MODE = (os.environ.get("PODPROMPT_LISTEN") or "tcp").strip().lower()
+VIEWER_SOCKET = os.environ.get("PODPROMPT_VIEWER_SOCKET") or ""
+DRIVER_SOCKET = os.environ.get("PODPROMPT_DRIVER_SOCKET") or ""
 
 # ── Control-plane guard ─────────────────────────────────────────────────────────
 # A PYTHON MIRROR of viewer/origin-guard.mjs. The two must agree; the cases in
@@ -182,6 +200,53 @@ def authenticate(headers):
         return None
     return {"kind": "local"}
 
+
+# ── Reaching driver.mjs ─────────────────────────────────────────────────────────
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection over an AF_UNIX socket.
+
+    urllib has no notion of a socket path, and http.client's own machinery is
+    entirely happy to speak HTTP over any connected socket — only connect()
+    needs replacing. The Host header stays "localhost" because the guard on the
+    far end checks the hostname and HTTP/1.1 requires the header to exist; there
+    is no port here for it to carry.
+    """
+
+    def __init__(self, socket_path, timeout=None):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _driver_get(path, timeout=15):
+    """GET `path` from driver.mjs over whichever transport is in use."""
+    if LISTEN_MODE == "unix":
+        if not DRIVER_SOCKET:
+            raise RuntimeError(
+                "PODPROMPT_LISTEN=unix but PODPROMPT_DRIVER_SOCKET is unset; "
+                "start-viewer.sh is what normally exports it"
+            )
+        conn = _UnixHTTPConnection(DRIVER_SOCKET, timeout=timeout)
+        try:
+            conn.request("GET", path, headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status < 200 or resp.status >= 300:
+                raise RuntimeError(f"driver returned HTTP {resp.status} for {path}")
+            return body
+        finally:
+            conn.close()
+
+    url = f"http://127.0.0.1:{DRIVER_PORT}{path}"
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read()
+
 # ── Per-session shared state ────────────────────────────────────────────────────
 # sessionId -> {"log": [...], "seeded": bool, "seeding": bool, "retry_scheduled": bool,
 #               "history_ids": set, "clients": [Queue, ...], "last_status": {type: payload}}
@@ -298,14 +363,13 @@ def _fetch_session_history(session_id: str, backend: str | None = None) -> list:
     empty list was indistinguishable from a genuinely empty session, so
     _ensure_seeded would lock the session in a state where its (real,
     large) history was never shown again."""
-    url = f"http://127.0.0.1:{DRIVER_PORT}/session-history?sessionId={urllib.parse.quote(session_id)}"
+    path = f"/session-history?sessionId={urllib.parse.quote(session_id)}"
     if backend:
-        url += f"&backend={urllib.parse.quote(backend)}"
+        path += f"&backend={urllib.parse.quote(backend)}"
     last_exc = None
     for delay in (0.0, 0.4, 1.0):
         try:
-            with urllib.request.urlopen(url, timeout=15) as resp:
-                return json.loads(resp.read())
+            return json.loads(_driver_get(path, timeout=15))
         except Exception as e:
             last_exc = e
             if delay:
@@ -450,6 +514,41 @@ def _schedule_seed_retry(session_id: str, backend: str | None):
         _ensure_seeded(session_id, backend)
 
     threading.Thread(target=waiter, daemon=True).start()
+
+
+# ── HTTP server ────────────────────────────────────────────────────────────────
+class UnixHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer over an AF_UNIX socket.
+
+    socketserver is transport-agnostic apart from two assumptions that only
+    hold for AF_INET, and both have to be unpicked:
+
+      - server_bind() calls getfqdn() on the bound address to work out
+        server_name/server_port. For a filesystem path that is meaningless, so
+        they are set by hand.
+      - accept() on an AF_UNIX socket returns an EMPTY client address, and
+        BaseHTTPRequestHandler indexes client_address[0] when it wants to name
+        the peer. A placeholder keeps that from raising IndexError on a code
+        path that only exists to produce log lines we suppress anyway.
+
+    There is no peer address to report because there is no peer address: the
+    kernel answered "may this uid open this file" before we ever saw the
+    connection, which is the entire reason this class exists.
+    """
+
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        # Named explicitly rather than reached through __bases__: the MRO here
+        # is (ThreadingMixIn, HTTPServer), so __bases__[0] is the mixin, which
+        # has no server_bind at all. TCPServer's is the one that just binds.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = 0
+
+    def get_request(self):
+        conn, _ = self.socket.accept()
+        return conn, ("localhost", 0)
 
 
 # ── HTTP handler ───────────────────────────────────────────────────────────────
@@ -830,17 +929,59 @@ def main():
         EXTRA_ORIGINS.add(origin)
         EXTRA_HOSTNAMES.add(hostname)
 
-    # See the module docstring: 0.0.0.0 is required for Docker's -p publish to
-    # work at all, and is scoped by that publish. Under --host-network there is
-    # no publish and no namespace, so podprompt sets this to 127.0.0.1.
-    bind_addr = os.environ.get("PODPROMPT_BIND_ADDR") or "0.0.0.0"
-    server = ThreadingHTTPServer((bind_addr, args.port), Handler)
-    print(f"[viewer] open http://localhost:{args.port} in your browser")
+    if LISTEN_MODE == "unix":
+        if not VIEWER_SOCKET:
+            raise SystemExit(
+                "PODPROMPT_LISTEN=unix but PODPROMPT_VIEWER_SOCKET is unset. "
+                "start-viewer.sh exports it; see design/auth.md §4.6."
+            )
+        # A socket file left by an unclean exit makes bind() fail with
+        # EADDRINUSE while nothing is listening at all.
+        try:
+            os.unlink(VIEWER_SOCKET)
+        except FileNotFoundError:
+            pass
+        server = UnixHTTPServer(VIEWER_SOCKET, Handler)
+        # 0600 on the socket as well as 0700 on its directory. The directory is
+        # what actually stops another user, but a socket that is itself
+        # group-writable would become reachable the moment anything loosened
+        # the directory, and there is no reason to rely on that not happening.
+        os.chmod(VIEWER_SOCKET, 0o600)
+        print(f"[viewer] listening on {VIEWER_SOCKET} (unix socket, 0600)")
+        print(f"[viewer] forward it with: ssh -L {args.port}:{VIEWER_SOCKET} <host>")
+    else:
+        # See the module docstring: 0.0.0.0 is required for Docker's -p publish
+        # to work at all, and is scoped by that publish. Under --host-network
+        # there is no publish and no namespace, so podprompt sets this to
+        # 127.0.0.1.
+        bind_addr = os.environ.get("PODPROMPT_BIND_ADDR") or "0.0.0.0"
+        server = ThreadingHTTPServer((bind_addr, args.port), Handler)
+        print(f"[viewer] open http://localhost:{args.port} in your browser")
+
+    # Default SIGTERM terminates the process outright, so the cleanup below
+    # never runs — which left a stale viewer.sock behind on every ordinary
+    # shutdown (start-viewer.sh's children are killed, not Ctrl-C'd). Turning
+    # it into SystemExit lets `finally` run. Raising from the handler rather
+    # than calling server.shutdown() on purpose: shutdown() blocks until
+    # serve_forever() acknowledges, and called from the same thread that is
+    # inside serve_forever() it deadlocks.
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
+        if LISTEN_MODE == "unix":
+            # A socket file outlives its process, and the leftover makes the
+            # next bind() fail with EADDRINUSE while nothing is listening.
+            # Startup unlinks a stale one too, for the case where we were
+            # killed with a signal no handler can catch.
+            try:
+                os.unlink(VIEWER_SOCKET)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

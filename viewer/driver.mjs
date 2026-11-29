@@ -83,11 +83,11 @@
 // module-level variables — this is what lets turns in different sessions
 // run fully concurrently regardless of backend.
 
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { randomUUID } from "node:crypto";
 import { URL } from "node:url";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
 import { createClaudeCodeBackend } from "./backends/claude-code.mjs";
@@ -105,6 +105,10 @@ import {
   CATEGORY, NO_RETRY, classifyFailure, nextAttemptAt, createLimitRegistry,
 } from "./limits.mjs";
 import { createGuard, parseExtraOrigins } from "./origin-guard.mjs";
+import {
+  assertListenModeIsSafe, clearStaleSocket, listenMode, prepareSocketDir,
+  resolveSocketDir, socketPathFor,
+} from "./listen.mjs";
 
 function parseArgs(argv) {
   const args = {
@@ -131,6 +135,81 @@ const PODPROMPT_STATE_DIR = process.env.PODPROMPT_STATE_DIR
   || nodePath.join(os.homedir(), ".local", "state", "podprompt");
 const VIEWER_MESSAGE_URL = `http://127.0.0.1:${args.viewerPort}/message`;
 const VIEWER_STATUS_URL = `http://127.0.0.1:${args.viewerPort}/status`;
+
+// ── Where we listen, and how we reach server.py ─────────────────────────────
+// tcp is the default and is unchanged: under Docker the container has its own
+// network namespace and the publish is scoped to 127.0.0.1. unix is for a
+// SHARED host, where loopback is not a boundary because every user shares it.
+// See listen.mjs.
+const LISTEN_MODE = listenMode();
+assertListenModeIsSafe();
+
+let VIEWER_SOCKET = null;
+let DRIVER_SOCKET = null;
+if (LISTEN_MODE === "unix") {
+  // Normally start-viewer.sh has already resolved the directory and exported
+  // both paths, so this process and server.py cannot disagree about where the
+  // sockets are. Resolving here too would be the same rule written twice in
+  // two languages — which is exactly how origin-guard's default-port handling
+  // drifted — so the exported value wins whenever it exists, and the fallback
+  // below is only for running the driver by hand.
+  if (process.env.PODPROMPT_DRIVER_SOCKET && process.env.PODPROMPT_VIEWER_SOCKET) {
+    DRIVER_SOCKET = process.env.PODPROMPT_DRIVER_SOCKET;
+    VIEWER_SOCKET = process.env.PODPROMPT_VIEWER_SOCKET;
+    prepareSocketDir(nodePath.dirname(DRIVER_SOCKET), { uid: process.getuid() });
+    console.log(`[driver] socket dir: ${nodePath.dirname(DRIVER_SOCKET)} (from the launcher)`);
+  } else {
+    const uid = process.getuid();
+    const { dir, source } = resolveSocketDir({ uid });
+    prepareSocketDir(dir, { uid });
+    VIEWER_SOCKET = socketPathFor(dir, "viewer");
+    DRIVER_SOCKET = socketPathFor(dir, "driver");
+    // Printed so the `ssh -L` stanza can be copied rather than guessed at: the
+    // path depends on which of three sources won, and working that out by hand
+    // is how a tunnel ends up pointed at a socket that is not there.
+    console.log(`[driver] socket dir: ${dir} (from ${source})`);
+  }
+}
+
+// A browser cannot dial a Unix socket — a URL names a host and a port and has
+// no grammar for a path — but this process can, and so can ssh, which is what
+// makes socket mode usable from a browser at all (it does the TCP→AF_UNIX
+// translation on the remote end).
+//
+// Deliberately a wrapper around the existing call sites rather than a rewrite
+// of them: in tcp mode this IS global fetch, byte for byte, and the whole
+// socket path is skipped.
+function viewerFetch(url, init = {}) {
+  if (LISTEN_MODE !== "unix") return fetch(url, init);
+
+  const { pathname, search } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath: VIEWER_SOCKET,
+        path: `${pathname}${search}`,
+        method: init.method || "GET",
+        // There is no port here, but the guard still checks the hostname, and
+        // HTTP/1.1 requires the header to exist at all.
+        headers: { Host: "localhost", ...(init.headers || {}) },
+      },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          async json() { return JSON.parse(data); },
+          async text() { return data; },
+        }));
+      },
+    );
+    req.on("error", reject);
+    if (init.body) req.write(init.body);
+    req.end();
+  });
+}
 
 // Who may drive the control plane. Both ports are allowed as an origin because
 // the page can be served from either in principle; see origin-guard.mjs for
@@ -193,7 +272,7 @@ async function broadcast(sessionId, role, text, id, ts, model, origin) {
   }
   return enqueueSend(sessionId, async () => {
     try {
-      await fetch(VIEWER_MESSAGE_URL, {
+      await viewerFetch(VIEWER_MESSAGE_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -261,7 +340,7 @@ async function broadcastStatus(sessionId, payload) {
   }
   return enqueueSend(sessionId, async () => {
     try {
-      await fetch(VIEWER_STATUS_URL, {
+      await viewerFetch(VIEWER_STATUS_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId, ...payload }),
@@ -3297,6 +3376,11 @@ function spawnOpencode() {
       // registers nothing, which is what keeps the user's own OpenCode
       // unaffected by a file PodPrompt put in their config directory.
       PODPROMPT_DRIVER_URL: `http://127.0.0.1:${args.port}`,
+      // In socket mode there is no port for the plugin to dial: a loopback
+      // port here would be reachable by every other user on a shared node,
+      // which is the whole reason we are on a socket. Absent in tcp mode, so
+      // the plugin's transport is unchanged there.
+      ...(DRIVER_SOCKET ? { PODPROMPT_DRIVER_SOCKET: DRIVER_SOCKET } : {}),
       // Declares podprompt-message/-delegate as "ask" and points at the
       // messaging instructions. MERGES with the user's config; see
       // writeOpencodeConfigDoc.
@@ -5673,7 +5757,7 @@ const server = createServer(async (req, res) => {
     // depth would otherwise never be fetched. Dropping the seed makes the
     // next connect re-read at the new depth.
     try {
-      await fetch(VIEWER_MESSAGE_URL.replace("/message", "/reseed"), {
+      await viewerFetch(VIEWER_MESSAGE_URL.replace("/message", "/reseed"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
@@ -6241,8 +6325,38 @@ const server = createServer(async (req, res) => {
 // from an older launcher, behaves as it always did.
 const BIND_ADDR = process.env.PODPROMPT_BIND_ADDR || "0.0.0.0";
 
-server.listen(args.port, BIND_ADDR, () => {
-  console.log(`[driver] listening on ${BIND_ADDR}:${args.port}, forwarding to viewer at ${VIEWER_MESSAGE_URL}`);
+function announce() {
   console.log(`[driver] new-chat default backend: ${defaultBackendId()}`);
   console.log("[driver] multi-session — no pinned session id; each request names its own target");
-});
+}
+
+if (LISTEN_MODE === "unix") {
+  // 0600 on the socket as well as 0700 on its directory. The directory is what
+  // actually stops another user — connect() needs search permission on every
+  // component of the path — but a socket that is itself group/world-writable
+  // would become reachable the moment anything loosened the directory, and
+  // there is no reason to depend on that not happening.
+  clearStaleSocket(DRIVER_SOCKET);
+  server.listen(DRIVER_SOCKET, () => {
+    chmodSync(DRIVER_SOCKET, 0o600);
+    console.log(`[driver] listening on ${DRIVER_SOCKET} (unix socket, 0600), forwarding to viewer at ${VIEWER_SOCKET}`);
+    announce();
+  });
+
+  // The socket is a file: process exit does not remove it, and the leftover
+  // makes the next bind() fail with EADDRINUSE while nothing is listening.
+  // clearStaleSocket covers the crash case on the way back up; this covers the
+  // ordinary case on the way down.
+  const unlinkSocket = () => {
+    try { clearStaleSocket(DRIVER_SOCKET); } catch { /* exiting anyway */ }
+  };
+  process.on("exit", unlinkSocket);
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => { unlinkSocket(); process.exit(0); });
+  }
+} else {
+  server.listen(args.port, BIND_ADDR, () => {
+    console.log(`[driver] listening on ${BIND_ADDR}:${args.port}, forwarding to viewer at ${VIEWER_MESSAGE_URL}`);
+    announce();
+  });
+}

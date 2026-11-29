@@ -680,6 +680,12 @@ deploy_viewer() {
     #
     # Skipped on purpose:
     #   *.test.mjs      tests; nothing at runtime imports them
+    #   *_test.py       the same, for the Python half of the guard's
+    #                   cross-language parity check (origin_guard_test.py) —
+    #                   it does not end in .test.mjs, so it needs its own
+    #                   pattern rather than riding on that one
+    #   *-cases.json    shared test fixtures (origin-guard-cases.json), read
+    #                   only by those tests
     #   package*.json   dependencies are baked into the image, not deployed
     #                   here (see this function's header)
     #   node_modules    same
@@ -691,7 +697,7 @@ deploy_viewer() {
         [ -e "$entry" ] || continue          # unmatched glob stays literal
         name="$(basename "$entry")"
         case "$name" in
-            *.test.mjs|package.json|package-lock.json|node_modules|__pycache__)
+            *.test.mjs|*_test.py|*-cases.json|package.json|package-lock.json|node_modules|__pycache__)
                 continue ;;
         esac
         manifest+=("$name")

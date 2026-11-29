@@ -215,7 +215,7 @@ process is not in a private network namespace. That is the actual dangerous
 configuration, and it should be unreachable by accident rather than a footgun
 the operator must remember not to fire.
 
-### 4.5 Socket mode has three HTTP clients to convert
+### 4.5 Socket mode has four HTTP clients to convert
 
 This is the real cost of the design and the main implementation risk.
 
@@ -233,9 +233,18 @@ nothing does.
 
 | Client | Call sites | Conversion |
 |---|---|---|
-| `driver.mjs` → `server.py` | `VIEWER_MESSAGE_URL`, `VIEWER_STATUS_URL`, `/reseed` (`:187`, `:255`, `:5646`) | `http.request({ socketPath })` is built into Node. Easy. |
-| `opencode-plugin.ts` → driver | `fetch()` at `:54` | Bun's `fetch` takes a `unix:` option. ~3 lines — **but in a file executing inside OpenCode's runtime, not ours.** Highest-risk item; verify against the pinned OpenCode major before committing. |
+| `driver.mjs` → `server.py` | `VIEWER_MESSAGE_URL`, `VIEWER_STATUS_URL`, `/reseed` | `http.request({ socketPath })` is built into Node. Easy. |
+| `server.py` → driver | `/session-history` via `urllib.request.urlopen` (`server.py:301`) | Needs a small `AF_UNIX` `HTTPConnection`/opener. **This one was missed in the first draft of this table** — it is the seeding path, so losing it would not break a turn, it would silently stop transcripts from loading. |
+| `opencode-plugin.ts` → driver | `fetch()` at `:54` | Bun's `fetch` takes a `unix` option (OpenCode 2.2.7 runs Bun 1.4.4, which has it). Gated on an env var so tcp mode is byte-for-byte unchanged. **Cannot be exercised without a live OpenCode session — the one item here not covered by a test.** |
 | Browser → both | `viewer.html` | None. Reaches TCP locally, or the SSH forward remotely. `viewer.html` is untouched either way. |
+
+A fifth client deliberately **stays on TCP**: `driver.mjs` → `opencode serve` on
+`127.0.0.1:<opencodePort>`. On a shared node that port is reachable by other
+local users, exactly like the driver's own would be — but unlike the driver's,
+it is protected by `OPENCODE_SERVER_PASSWORD`, which OpenCode actually checks
+on every request. That is a real credential guarding a loopback port, and it is
+why that password survived the deletion of `PODPROMPT_TOKEN`: the difference
+between the two is whether anybody verifies them.
 
 If the plugin conversion proves unworkable on some OpenCode version, the
 fallback is **not** a token-protected TCP port — under Apptainer the plugin and
@@ -366,10 +375,19 @@ returning `local` on transport+Origin, and deletes `PODPROMPT_TOKEN` and the
 plugin's `X-PodPrompt-Token` header as unverified dead weight.
 
 **Commit 2 — Unix socket listen mode.** `PODPROMPT_LISTEN`, the `AF_UNIX`
-subclass in `server.py`, the three client conversions in §4.5, socket-directory
-resolution and ownership checks in §4.6, launcher wiring, fail-closed check.
+subclass in `server.py`, the client conversions in §4.5, socket-directory
+resolution and ownership checks in §4.6, fail-closed check.
 
 Commit 1 is worth shipping even if the Apptainer deployment never happens.
+
+**Not in either commit: `bin/podprompt` wiring.** No launcher path sets
+`PODPROMPT_LISTEN=unix` yet, because the only runtime that needs it is
+Apptainer and that work is deferred. Threading it through `docker run` would be
+wrong on its own terms — a socket inside a Docker container is not reachable by
+a browser on the host, since there is no ssh hop to translate TCP to
+`AF_UNIX`. So socket mode currently has exactly one entry point,
+`start-viewer.sh` with the environment set, which is what the Apptainer runtime
+will use. The capability is complete and tested; what is missing is a caller.
 
 ---
 

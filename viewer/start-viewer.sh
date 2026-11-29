@@ -81,6 +81,55 @@ else
     echo "[start-viewer] $PODPROMPT_LOG_DIR is not writable; continuing without file logs" >&2
 fi
 
+# ── socket directory (PODPROMPT_LISTEN=unix only) ──────────────────────────
+# Resolved HERE, once, and exported to both children, so server.py and
+# driver.mjs cannot disagree about where the sockets are. The alternative —
+# each resolving independently — is the same rule implemented twice in two
+# languages, which is how the guard's default-port handling drifted before a
+# shared test table caught it.
+#
+# NOT $XDG_RUNTIME_DIR unconditionally. systemd-logind deletes /run/user/$UID
+# when the user's last login session ends, and on a remote node this runs
+# detached under tmux, so logging out is the normal case rather than an exotic
+# one. $HOME is no good either: an AF_UNIX socket generally cannot be bound on
+# NFS, which is exactly what home is on the clusters this mode exists for. So
+# /tmp is the fallback — local, always present, and surviving logout. Its
+# world-writability is irrelevant: what matters is the 0700 directory inside
+# it, which is checked below.
+if [ "${PODPROMPT_LISTEN:-tcp}" = "unix" ]; then
+    if [ -n "$PODPROMPT_SOCKET_DIR" ]; then
+        _sockdir="$PODPROMPT_SOCKET_DIR"
+    elif [ -n "$XDG_RUNTIME_DIR" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+        _sockdir="$XDG_RUNTIME_DIR/podprompt"
+    else
+        _sockdir="/tmp/podprompt-$(id -u)"
+    fi
+
+    if ! mkdir -p "$_sockdir" 2>/dev/null; then
+        echo "[start-viewer] cannot create socket directory $_sockdir" >&2
+        exit 1
+    fi
+    chmod 700 "$_sockdir" || exit 1
+
+    # The fallback lives in world-writable /tmp, so a directory that is already
+    # there might belong to somebody who got in first — and putting our sockets
+    # inside it would hand them the control plane, the exact thing the socket
+    # was chosen to prevent. Ownership is the check that matters; mode alone
+    # would pass on a 0700 directory owned by another user.
+    _sockowner=$(stat -c '%u' "$_sockdir" 2>/dev/null || echo "")
+    if [ -n "$_sockowner" ] && [ "$_sockowner" != "$(id -u)" ]; then
+        echo "[start-viewer] refusing $_sockdir: owned by uid $_sockowner, not $(id -u)." >&2
+        echo "[start-viewer] remove it, or set PODPROMPT_SOCKET_DIR." >&2
+        exit 1
+    fi
+
+    PODPROMPT_VIEWER_SOCKET="$_sockdir/viewer.sock"
+    PODPROMPT_DRIVER_SOCKET="$_sockdir/driver.sock"
+    export PODPROMPT_VIEWER_SOCKET PODPROMPT_DRIVER_SOCKET
+    echo "[start-viewer] unix sockets in $_sockdir"
+    echo "[start-viewer] ssh -L ${VIEWER_PORT:-7843}:$PODPROMPT_VIEWER_SOCKET -L ${VIEWER_DRIVER_PORT:-7844}:$PODPROMPT_DRIVER_SOCKET <host>"
+fi
+
 # tee to the file when logging is available, otherwise just pass the stream
 # through untouched. Keeps the pipeline shape identical either way.
 logto() {

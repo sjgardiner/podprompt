@@ -41,6 +41,20 @@
 // Origin at all — see origin-guard.mjs.
 const DRIVER_URL = process.env.PODPROMPT_DRIVER_URL || "http://127.0.0.1:7844"
 
+// Set only when the driver is listening on a Unix socket (PODPROMPT_LISTEN=
+// unix), which is the shared-host case: there, a loopback TCP port would be
+// reachable by every other user on the node, so there is no port to dial.
+//
+// Bun's fetch takes a `unix` option for exactly this (OpenCode 2.2.7 runs Bun
+// 1.4.4). The URL is still required and still parsed — it just names the
+// request line rather than the destination — so DRIVER_URL stays as it is and
+// only the transport changes.
+//
+// Gated rather than unconditional so tcp mode is byte-for-byte what it was: if
+// this option were ever unsupported by the runtime underneath us, it could
+// only affect socket mode, and the driver's log names the socket it is on.
+const DRIVER_SOCKET = process.env.PODPROMPT_DRIVER_SOCKET || ""
+
 type Receipt = {
   ok: boolean
   reason?: string
@@ -56,8 +70,9 @@ async function driverFetch(path: string, init?: RequestInit) {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   const res = await fetch(`${DRIVER_URL}${path}`, {
     ...init,
+    ...(DRIVER_SOCKET ? { unix: DRIVER_SOCKET } : {}),
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-  })
+  } as RequestInit)
   const text = await res.text()
   let body: any = null
   try { body = text ? JSON.parse(text) : null } catch { body = { error: text } }

@@ -27,6 +27,19 @@
 say() { printf '\n== %s ==\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# UPS nests products/<name>/<version>/<qualifier>/bin/<exe> — five levels
+# before anything executable — so a shallow search reports "nothing here" about
+# a tree full of binaries. Shared by sections 5 and 6 so they cannot disagree
+# about what they are looking at; they did once, and section 6 silently skipped
+# every run while section 5 printed pages.
+find_executables() {
+    _dir="$1"; _max="${2:-8}"
+    find "$_dir" -maxdepth 6 -type d -name bin 2>/dev/null | head -4 \
+        | while read -r _bd; do
+              find "$_bd" -maxdepth 1 -type f -perm -u+x 2>/dev/null | head -4
+          done | head -"$_max"
+}
+
 # ── Run this on the BARE HOST, not inside a container ───────────────────────
 # Section 5 asks "do these binaries work OUTSIDE SL7?". Run inside an SL7
 # container it answers "everything resolves" — which is true, trivially, and
@@ -119,11 +132,7 @@ else
         # search reports "nothing here" about a tree full of binaries. Look for
         # bin/ directories first, which is both faster and more accurate than
         # walking every file under a CVMFS repo.
-        bins=$(find "$d" -maxdepth 6 -type d -name bin 2>/dev/null | head -4 \
-               | while read -r bd; do
-                     find "$bd" -maxdepth 1 -type f -perm -u+x 2>/dev/null | head -4
-                 done)
-        [ -z "$bins" ] && bins=$(find "$d" -maxdepth 7 -type f -perm -u+x 2>/dev/null | head -8)
+        bins=$(find_executables "$d" 8)
         if [ -z "$bins" ]; then
             echo "  no executables found under $d (searched 7 levels)"
             echo "  is the repo actually mounted? autofs only shows what has been touched:"
@@ -145,10 +154,24 @@ else
         done
     done
     echo
-    echo "  READING THIS:"
-    echo "   - nothing MISSING, and 'needs' <= this host's glibc  -> AL9 base is enough; no SL7 anywhere."
-    echo "   - MISSING libs (libcrypt.so.1, libssl.so.10, ncurses5...) -> try AL9 + compat packages first."
-    echo "   - still missing, or needs > host glibc               -> the image base has to be SL7."
+    echo "  READING THIS — and the UPS caveat matters more than the numbers:"
+    echo
+    echo "  If the MISSING list is full of PRODUCT libraries — libart_*, libCore.so,"
+    echo "  libRIO.so, libboost_*.so.1.5x, libCLHEP*, libcetlib, libfhiclcpp — then this"
+    echo "  section has told you NOTHING about AL9. UPS products resolve those only"
+    echo "  after \`setup\` puts them on LD_LIBRARY_PATH, so a bare ldd shows them"
+    echo "  missing on SL7 too. Same for \"needs GLIBC_2.2.5\": those are thin launcher"
+    echo "  executables that barely touch glibc."
+    echo
+    echo "  The real test for a UPS product is FUNCTIONAL, inside a container:"
+    echo "    apptainer exec -B /cvmfs <image> bash -lc \\"
+    echo "      'source /cvmfs/<exp>.opensciencegrid.org/products/setups; setup <prod> <ver> -q <qual>; <exe> --version'"
+    echo
+    echo "  Only when the MISSING list is SYSTEM libraries (libcrypt.so.1, libssl.so.10,"
+    echo "  libtinfo.so.5, libtiff.so.5) does the base-image question turn on it:"
+    echo "   - nothing missing, needs <= host glibc -> AL9 is enough, no SL7 anywhere."
+    echo "   - a short system-library list          -> AL9 + compat packages."
+    echo "   - long or exotic, or needs > host      -> the base has to be SL7."
 fi
 
 say "6. the same binaries inside a stock AL9 container"
@@ -190,7 +213,7 @@ else
 
     binds=""
     for d in "$@"; do [ -d "$d" ] && binds="$binds -B $d:$d:ro"; done
-    first=$(find "$1" -maxdepth 2 -type f -perm -u+x 2>/dev/null | head -1)
+    first=$(find_executables "$1" 1)
     if [ -z "$first" ]; then
         echo "skipped (no executable found to test)"
     else

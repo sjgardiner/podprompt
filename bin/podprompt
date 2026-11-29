@@ -1339,7 +1339,17 @@ run_apptainer() {
     # which is the same arrangement the docker path already has.
     local chome="/opt/podprompt-home"
     local hostchome="$PODPROMPT_STATE_DIR/apptainer-home"
-    mkdir -p "$hostchome" || exit 1
+
+    # Apptainer refuses to bind a source that does not exist, where docker's -v
+    # would have created it. On a node where PodPrompt has never run, none of
+    # these exist yet, and the failure is one terse line naming a path with no
+    # hint that it was simply never created. Make them first.
+    local d
+    for d in "$hostchome" "$CONFIG_DIR" "$PODPROMPT_STATE_DIR" \
+             "$OPENCODE_CONFIG_DIR" "$OPENCODE_DATA_DIR" \
+             "$OPENCODE_STATE_DIR" "$OPENCODE_CACHE_DIR"; do
+        mkdir -p "$d" || { echo "Error: could not create $d" >&2; exit 1; }
+    done
 
     # THE SOCKETS MUST LIVE ON THE HOST. --containall gives the container a
     # private /tmp, so a socket created inside it would be invisible to the

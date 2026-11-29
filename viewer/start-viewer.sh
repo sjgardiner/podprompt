@@ -42,12 +42,36 @@
 # log-once condition (see driver.mjs's backendSessionsFailing) rather than a
 # fatal error.
 #
-# Paths below are deliberately $HOME-relative, not hardcoded to a specific
-# username's home directory — this exact script used to hardcode
-# /home/claude/... literally, which silently broke when the container's OS
-# user was later renamed. $HOME is set explicitly by podprompt regardless
-# of which user the image defines, so this stays correct across that kind of
-# rename with no edit needed here.
+# The app's own files are found RELATIVE TO THIS SCRIPT, not under $HOME.
+#
+# They used to be $HOME-relative, which was itself a fix: the path was once
+# hardcoded to /home/claude/... and broke silently when the container's OS user
+# was renamed. $HOME-relative survived that, but it still assumed the app lives
+# inside somebody's home directory. Under Apptainer it does not — the runtime
+# prefix is bind-mounted read-only at /opt/podprompt (see
+# design/containerization.md) and --no-home means $HOME is not even there.
+#
+# Self-relative covers both: in the Docker image this script sits in
+# $HOME/.local/share/podprompt/viewer/ and resolves to exactly the same place
+# it always did, so nothing about that deployment changes.
+#
+# $HOME is still used below for LOGS and for per-backend state, which really
+# are the user's and really are bind-mounted.
+# Symlinks are followed first. The runtime prefix links this script into its
+# own bin/ (so one directory can be put on PATH), and $0 is then that link —
+# dirname of which is bin/, where server.py and driver.mjs are not. Same
+# reasoning, and same loop, as bin/podprompt's resolve_self_dir; `readlink -f`
+# is avoided because this is /bin/sh and a relative link target has to be
+# resolved against the link's own directory, not the caller's cwd.
+_self="$0"
+while [ -L "$_self" ]; do
+    _target="$(readlink "$_self")"
+    case "$_target" in
+        /*) _self="$_target" ;;
+        *)  _self="$(dirname -- "$_self")/$_target" ;;
+    esac
+done
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$_self")" && pwd)"
 
 # ── persistent logs ────────────────────────────────────────────────────────
 # Until 2026-11-10 both services wrote only to the container's terminal and
@@ -146,7 +170,7 @@ for line in sys.stdin:
     sys.stdout.write(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]+"Z "+line)'
 }
 
-python3 "$HOME/.local/share/podprompt/viewer/server.py" --port "${VIEWER_PORT:-7843}" --driver-port "${VIEWER_DRIVER_PORT:-7844}" 2>&1 | stamp | logto "$PODPROMPT_LOG_DIR/server.log" &
+python3 "$SELF_DIR/server.py" --port "${VIEWER_PORT:-7843}" --driver-port "${VIEWER_DRIVER_PORT:-7844}" 2>&1 | stamp | logto "$PODPROMPT_LOG_DIR/server.log" &
 
 # driver.mjs no longer takes a pinned session id at all: it creates
 # per-session state lazily the first time a prompt actually arrives for a
@@ -168,7 +192,7 @@ python3 "$HOME/.local/share/podprompt/viewer/server.py" --port "${VIEWER_PORT:-7
 # picker was last used with for its own pre-selected radio button
 # (defaultBackendId(), backed by viewer-last-backend.json) — neither needs
 # anything from this launch script.
-node "$HOME/.local/share/podprompt/viewer/driver.mjs" \
+node "$SELF_DIR/driver.mjs" \
     --port "${VIEWER_DRIVER_PORT:-7844}" \
     --viewer-port "${VIEWER_PORT:-7843}" \
     --cwd "$(pwd)" \

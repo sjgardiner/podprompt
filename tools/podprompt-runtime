@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# Assemble the PodPrompt runtime prefix for an Apptainer deployment.
+#
+#     tools/podprompt-runtime [PREFIX]
+#
+# Default PREFIX: $PODPROMPT_RUNTIME, else ~/.local/share/podprompt/runtime.
+# Idempotent — re-running skips finished stages. No root, no admin, no build.
+#
+#
+# WHAT THIS IS FOR
+# ----------------
+# The Apptainer deployment runs inside the STOCK fnal-wn-sl7 image, unmodified,
+# with this prefix bound in read-only (see design/containerization.md). Nothing
+# is built and no SIF is produced, because `apptainer build` from a definition
+# file needs root or --fakeroot, and --fakeroot needs subuid mappings an admin
+# has to configure. On a no-admin shared node that may simply be unavailable,
+# so a design that requires a build may be undeliverable.
+#
+# The SL7 image supplies ONLY libc and the system libraries ROOT and LArSoft
+# link against. Everything the agent itself touches comes from here and is
+# current: SL7's own git is 1.8.3.1 and its python is 3.6, and viewer/server.py
+# needs python 3.10+ (it has PEP 604 annotations at module level with no
+# `from __future__ import annotations`, so they are evaluated at runtime).
+#
+#
+# THE GLIBC CONSTRAINT, WHICH IS THE WHOLE TRICK
+# ----------------------------------------------
+# Every component here targets glibc >= 2.17. SL7 is 2.17 and AL9 is 2.34, so
+# the SAME prefix runs under both — which is what makes the eventual AL9 +
+# Spack migration a change of base image rather than a rebuild.
+#
+# That property is fragile in one specific way: conda solves against the
+# glibc of whatever machine is RUNNING the solve. Built on AL9 it would happily
+# select 2.28+ packages that then fail inside SL7, and the failure would come
+# much later and look like a container problem. CONDA_OVERRIDE_GLIBC=2.17
+# below is what pins it, and it is not optional.
+#
+# Verified at the time of writing:
+#   micromamba   max symbol GLIBC_2.17
+#   git 2.56.1   __glibc >=2.17   (conda-forge)
+#   ripgrep 16   __glibc >=2.17   (conda-forge)
+#   python 3.1x  __glibc >=2.17   (conda-forge)
+#   node         linux-x64-glibc-217 build from unofficial-builds
+#   opencode     binary max symbol GLIBC_2.17, musl variant also published
+#   claude-code  pure JS, no native addons
+#
+# conda-forge's newest nodejs (26.x) requires __glibc >=2.28 and is NOT usable
+# here; 22.6.0 is the newest that is. Node is taken from unofficial-builds
+# anyway, pinned to the same version the Dockerfile uses, so the Apptainer and
+# Docker deployments run an identical runtime rather than a similar one.
+#
+#
+# NO LD_LIBRARY_PATH WRAPPERS
+# ---------------------------
+# An earlier draft of the design called for wrapping node/git/python to strip
+# LD_LIBRARY_PATH, on the theory that `setup root` would otherwise make them
+# resolve ROOT's libraries. Measured, that is the wrong fix: node's environment
+# is inherited by every Bash tool child, so stripping it at the wrapper removes
+# it from the agent's own shells and breaks the very `setup root` the agent is
+# there to run. `apptainer --containall` implies --cleanenv, so the container
+# starts with an empty environment anyway, and UPS only ever sets
+# LD_LIBRARY_PATH inside the child shell that ran `setup`. Wrapping would cost
+# function and buy nothing.
+
+set -euo pipefail
+
+NODE_VERSION="v20.20.2"          # keep in step with the Dockerfile
+PYTHON_SPEC="python>=3.11,<3.14"
+GLIBC_FLOOR="2.17"
+
+PREFIX="${1:-${PODPROMPT_RUNTIME:-$HOME/.local/share/podprompt/runtime}}"
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+log()  { printf '\033[1m==\033[0m %s\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64) ;;
+    *) die "this prefix is linux-x64 only (got $(uname -s)/$(uname -m))" ;;
+esac
+
+[ -d "$REPO_DIR/viewer" ] || die "no viewer/ next to $REPO_DIR — wrong checkout?"
+
+mkdir -p "$PREFIX"
+PREFIX="$(cd -- "$PREFIX" && pwd)"
+log "prefix: $PREFIX"
+
+# NFS home directories are slow for this and prone to lock trouble under npm,
+# and on the clusters this targets $HOME is exactly that. Worth one line of
+# warning rather than a mysterious ten-minute install.
+case "$(stat -f -c '%T' "$PREFIX" 2>/dev/null || echo unknown)" in
+    nfs*) note "WARNING: $PREFIX is on NFS. npm will be slow and may fight the"
+          note "         lock. Consider a local-disk path and bind it instead." ;;
+esac
+
+CONDA_DIR="$PREFIX/conda"
+NODE_DIR="$PREFIX/node"
+NPM_DIR="$PREFIX/npm"
+APP_DIR="$PREFIX/share/podprompt"
+BIN_DIR="$PREFIX/bin"
+
+# Every cache conda would otherwise scatter through $HOME lives inside the
+# prefix instead. Not tidiness: $HOME/.cache is not necessarily writable (in
+# PodPrompt's own image it is root-owned, and micromamba dies with a bare
+# "Permission denied [.../pkgs/cache/shards]"), and the whole point of this
+# prefix is to be a self-contained thing that gets bound somewhere else. A
+# build that reaches into $HOME is a build that behaves differently per user.
+export MAMBA_ROOT_PREFIX="$PREFIX/.mamba"
+export XDG_CACHE_HOME="$PREFIX/.cache"
+export CONDA_PKGS_DIRS="$PREFIX/.pkgs"
+
+# Each stage proves it did what it claimed, where it claimed it. A stage that
+# fails quietly otherwise surfaces two stages later as a missing file, and the
+# error names the wrong culprit — which is exactly how the micromamba
+# permission failure above first presented.
+expect() {
+    [ -x "$1" ] || die "$2 did not produce $1"
+}
+
+# ── 1. micromamba ───────────────────────────────────────────────────────────
+# One mostly-static binary whose own highest symbol is GLIBC_2.17, so it runs
+# on SL7 as well as on the host assembling the prefix.
+MAMBA="$PREFIX/.bootstrap/bin/micromamba"
+if [ ! -x "$MAMBA" ]; then
+    log "fetching micromamba"
+    mkdir -p "$PREFIX/.bootstrap"
+    curl -fsSL "https://micro.mamba.pm/api/micromamba/linux-64/latest" \
+        | tar -xj -C "$PREFIX/.bootstrap" bin/micromamba
+    [ -x "$MAMBA" ] || die "micromamba did not land at $MAMBA"
+else
+    note "micromamba present"
+fi
+
+# ── 2. git, ripgrep, python ─────────────────────────────────────────────────
+if [ ! -x "$CONDA_DIR/bin/git" ]; then
+    log "solving git / ripgrep / python against glibc $GLIBC_FLOOR"
+    # CONDA_OVERRIDE_GLIBC is the load-bearing part: without it the solve uses
+    # the BUILD host's glibc and can select packages that cannot run in SL7.
+    CONDA_OVERRIDE_GLIBC="$GLIBC_FLOOR" \
+    "$MAMBA" create --yes --quiet --prefix "$CONDA_DIR" \
+        --channel conda-forge --override-channels \
+        git ripgrep "$PYTHON_SPEC"
+    expect "$CONDA_DIR/bin/git" "micromamba"
+    expect "$CONDA_DIR/bin/rg" "micromamba"
+    expect "$CONDA_DIR/bin/python3" "micromamba"
+else
+    note "conda tools present"
+fi
+
+# ── 3. node ─────────────────────────────────────────────────────────────────
+# The glibc-217 variant from unofficial-builds. Official tarballs need 2.28+
+# and would fail inside SL7.
+if [ ! -x "$NODE_DIR/bin/node" ]; then
+    log "fetching node $NODE_VERSION (glibc-217 build)"
+    tarball="node-$NODE_VERSION-linux-x64-glibc-217.tar.gz"
+    url="https://unofficial-builds.nodejs.org/download/release/$NODE_VERSION/$tarball"
+    mkdir -p "$NODE_DIR"
+    curl -fsSL "$url" | tar -xz -C "$NODE_DIR" --strip-components=1 \
+        || die "could not fetch $url (does this version have a glibc-217 build?)"
+    expect "$NODE_DIR/bin/node" "the node tarball"
+else
+    note "node present"
+fi
+
+export PATH="$NODE_DIR/bin:$CONDA_DIR/bin:$PATH"
+
+# ── 4. the two agent backends ───────────────────────────────────────────────
+if [ ! -x "$NPM_DIR/bin/claude" ] || [ ! -x "$NPM_DIR/bin/opencode" ]; then
+    log "installing claude-code and opencode"
+    mkdir -p "$NPM_DIR"
+    npm install --silent --global --prefix "$NPM_DIR" \
+        @anthropic-ai/claude-code @opencode/cli
+    expect "$NPM_DIR/bin/claude" "npm install"
+    expect "$NPM_DIR/bin/opencode" "npm install"
+else
+    note "backends present"
+fi
+
+# The Dockerfile asserts this at build time rather than letting a wrong-platform
+# binary surface later as an unexplained backend failure. Same reasoning here.
+if ! "$NPM_DIR/bin/opencode" --version 2>/dev/null | grep -q 'v\?2\.'; then
+    die "opencode is not a 2.x build — the contested package name may have won"
+fi
+note "opencode $("$NPM_DIR/bin/opencode" --version 2>/dev/null)"
+
+# ── 5. the viewer app and its one dependency ────────────────────────────────
+# node_modules goes one level ABOVE viewer/, exactly as the Dockerfile places
+# it: node resolution walks up, and keeping viewer/ free of it means the whole
+# directory can be replaced wholesale without disturbing the dependency.
+log "deploying the viewer app"
+mkdir -p "$APP_DIR/viewer"
+cp "$REPO_DIR/viewer/package.json" "$REPO_DIR/viewer/package-lock.json" "$APP_DIR/"
+if [ ! -d "$APP_DIR/node_modules" ]; then
+    ( cd "$APP_DIR" && npm install --silent --no-audit --no-fund )
+else
+    note "viewer dependencies present"
+fi
+[ -d "$APP_DIR/node_modules/@anthropic-ai/claude-agent-sdk" ] \
+    || die "the Claude Agent SDK is missing from $APP_DIR/node_modules"
+
+# Mirrors bin/podprompt's --deploy-viewer skip list; see that function for why
+# the manifest is derived rather than enumerated.
+for entry in "$REPO_DIR"/viewer/*; do
+    name="$(basename "$entry")"
+    case "$name" in
+        *.test.mjs|*_test.py|*-cases.json|package.json|package-lock.json|node_modules|__pycache__)
+            continue ;;
+    esac
+    cp -R "$entry" "$APP_DIR/viewer/"
+done
+
+# ── 6. one PATH to bind ─────────────────────────────────────────────────────
+log "linking $BIN_DIR"
+mkdir -p "$BIN_DIR"
+link() {
+    [ -e "$2" ] || return 0
+    ln -sfn "$2" "$BIN_DIR/$1"
+}
+for t in node npm npx;        do link "$t" "$NODE_DIR/bin/$t";  done
+for t in git rg python python3; do link "$t" "$CONDA_DIR/bin/$t"; done
+for t in claude opencode;     do link "$t" "$NPM_DIR/bin/$t";   done
+link start-viewer.sh "$APP_DIR/viewer/start-viewer.sh"
+
+# ── 7. prove it ─────────────────────────────────────────────────────────────
+log "verifying"
+fail=0
+check() {
+    local label="$1" cmd="$2" want="$3" got
+    got="$("$BIN_DIR/$cmd" $want 2>&1 | head -1)" || { printf '   FAIL %s\n' "$label"; fail=1; return; }
+    printf '   %-12s %s\n' "$label" "$got"
+}
+check node    node    --version
+check npm     npm     --version
+check git     git     --version
+check ripgrep rg      --version
+check python  python3 --version
+check claude  claude  --version
+check opencode opencode --version
+
+# The check that actually matters: nothing in the prefix may need a symbol
+# newer than SL7's glibc. Reported per-binary so a single bad component is
+# named rather than the whole prefix being declared suspect.
+log "glibc symbol audit (floor $GLIBC_FLOOR)"
+# Written with `if` rather than `cond && action`, deliberately. Under `set -e`
+# an `&&` list whose left side is false returns non-zero, and as the last
+# command in a loop body that kills the script — silently, mid-audit, with a
+# zero exit status from the backgrounding shell to make it look like success.
+# That is exactly what the first version of this loop did.
+audited=0
+too_new=0
+while IFS= read -r f; do
+    # `|| v=""` is required, not defensive. Most entries in bin/ are shell
+    # scripts or symlinks to .js files with no GLIBC_ symbols at all; grep then
+    # exits 1, `set -o pipefail` promotes that to the whole pipeline, and the
+    # assignment's non-zero status trips `set -e`. The script died here twice
+    # before this line existed — silently, because the audit is the last stage.
+    v=$( { readelf -V "$f" 2>/dev/null || true; } \
+         | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -u -V | tail -1 ) || v=""
+    if [ -n "$v" ]; then
+        audited=$((audited + 1))
+        num="${v#GLIBC_}"
+        if [ "$(printf '%s\n%s\n' "$GLIBC_FLOOR" "$num" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
+            printf '   TOO NEW  %-12s %s\n' "$v" "${f#"$PREFIX"/}"
+            too_new=$((too_new + 1))
+            fail=1
+        fi
+    fi
+done < <(find "$NODE_DIR/bin" "$CONDA_DIR/bin" "$NPM_DIR/bin" -type f -perm -u+x 2>/dev/null)
+
+if [ "$too_new" -eq 0 ]; then
+    note "$audited dynamically-linked binaries, all within glibc $GLIBC_FLOOR"
+else
+    note "$too_new of $audited binaries need a newer glibc than SL7 provides"
+fi
+
+echo
+if [ "$fail" = 0 ]; then
+    log "runtime prefix ready: $PREFIX"
+    note "bind it read-only at /opt/podprompt and run /opt/podprompt/bin/start-viewer.sh"
+else
+    die "the prefix is not usable as built — see the failures above"
+fi

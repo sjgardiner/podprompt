@@ -191,11 +191,26 @@ builds land and it reports when SL7 can be dropped.
 
 ## 6. Risks
 
-**`LD_LIBRARY_PATH` bleed is the likeliest source of late, strange breakage.**
-Once a session runs `setup root`, UPS prepends its own library paths, and the
-prefix's `git`/`node` may then resolve ROOT's libraries instead of their own.
-The prefix's binaries should be wrapped to sanitise their environment. This is
-the risk I would budget debugging time for.
+**`LD_LIBRARY_PATH` bleed — smaller than it first appeared, and the obvious fix
+is wrong.** The worry was that once a session runs `setup root`, UPS prepends
+its library paths and the prefix's `git`/`node` resolve ROOT's libraries
+instead of their own. An earlier draft of §7 called for wrapping those binaries
+to strip the variable.
+
+Measured, that fix costs function and buys nothing:
+
+- `node`'s environment is inherited by every Bash tool child (verified:
+  `LD_LIBRARY_PATH` set on `node` appears in the `bash` it spawns). Stripping
+  it at the wrapper removes it from the agent's own shells, breaking the very
+  `setup root` the agent exists to run.
+- `--containall` implies `--cleanenv`, so the container already starts with an
+  empty environment. There is nothing to strip at startup.
+- UPS sets `LD_LIBRARY_PATH` inside the child shell that ran `setup`. That
+  shell's siblings and its parent are unaffected.
+
+So: no wrappers. The residual risk is a persistent Bash session that runs
+`setup` and then invokes the prefix's `git` from the same shell, which is
+narrow and would show up immediately rather than subtly.
 
 **`opencode` on real SL7 is verified by symbol inspection, not execution.** The
 symbols are unambiguous (max `GLIBC_2.17`) but that is not the same as having

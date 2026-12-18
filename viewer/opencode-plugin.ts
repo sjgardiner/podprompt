@@ -246,6 +246,105 @@ export default {
       })
 
       editor.add({
+        name: "fork_session",
+        description:
+          "Branch a PodPrompt session into one or more copies that carry its conversation "
+          + "EXACTLY as it stands, then diverge. The opposite trade to delegate_session: a "
+          + "delegated session starts empty and must be briefed, a branch already knows "
+          + "everything this conversation knows. "
+          + "Two uses. Explore several directions from one starting point without the first "
+          + "answer colouring the rest. Or ask one question many times over from an identical "
+          + "context — count=10 with a prompt gives ten independent answers, which is the only "
+          + "honest way to find out how much a reply actually varies. "
+          + "Branches run on their source's backend; a transcript cannot move between backends "
+          + "intact. Forking yourself cuts just BEFORE your current turn, so a branch never "
+          + "inherits the half-finished tool call that created it.",
+        input: {
+          type: "object",
+          properties: {
+            source: {
+              type: "string",
+              description: "Which session to branch: an @handle from list_sessions, or \"me\" for"
+                + " this one (the default). Another session must be idle; your own never has to"
+                + " be.",
+            },
+            count: {
+              type: "number",
+              description: "How many branches to create, 1-8. Default 1. Every branch is"
+                + " identical at the moment of the split.",
+            },
+            prompt: {
+              type: "string",
+              description: "Send the SAME text to every branch. Omit to create them idle, to be"
+                + " opened by the user or sent work later with message_session.",
+            },
+            prompts: {
+              type: "array", items: { type: "string" },
+              description: "Send DIFFERENT text to each branch, one per branch — this sets the"
+                + " branch count, so do not also pass count. Cannot be combined with prompt.",
+            },
+            from: {
+              type: "number",
+              description: "Branch from a point in the past rather than the present: a transcript"
+                + " entry number as shown by read_session. Omit to branch from the latest"
+                + " completed exchange.",
+            },
+            title: {
+              type: "string",
+              description: "Base label for the branches; each is suffixed with its number.",
+            },
+            model: {
+              type: "string",
+              description: "Which model the branches run on. Omit to inherit the source's. Same"
+                + " rule as delegate_session: an unrecognised id is rejected with the list of"
+                + " real ones.",
+            },
+            await: {
+              type: "boolean",
+              description: "Default false: branches run in the background and report back as"
+                + " messages. Set true to hold your turn open until every branch has finished and"
+                + " get all their answers at once — which is what you want when comparing"
+                + " samples.",
+            },
+          },
+          required: [],
+          additionalProperties: false,
+        },
+        async execute(input: any, tctx: any) {
+          const args = input || {}
+          try {
+            await gate(ctx, tctx.sessionID, "podprompt-fork", String(args.source || "me"))
+          } catch (e: any) {
+            return say(`Not forked: permission denied (${e?.message || "rejected"}).`)
+          }
+          try {
+            const { body } = await driverFetch("/fork", {
+              method: "POST",
+              body: JSON.stringify({
+                from: tctx.sessionID,
+                source: args.source || null,
+                count: args.count,
+                prompt: args.prompt || null,
+                prompts: Array.isArray(args.prompts) ? args.prompts : null,
+                // Renamed on the wire: `from` is already this route's word for
+                // WHO is calling, and a tool argument must never be able to
+                // collide with the caller's identity.
+                from_entry: args.from ?? null,
+                title: args.title || null,
+                model: args.model || null,
+                awaitResult: args.await === true,
+              }),
+            })
+            const r = (body || {}) as any
+            if (!r.ok) return say(r.describe || `Fork failed (${r.reason || "unknown"}).`)
+            return say(r.describe)
+          } catch (e: any) {
+            return say(`Fork failed: ${e?.message || String(e)}`)
+          }
+        },
+      })
+
+      editor.add({
         name: "read_session",
         description:
           "Read the transcript of a PodPrompt session — another one, or your OWN. Use it to "

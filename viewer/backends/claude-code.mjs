@@ -23,7 +23,7 @@ import nodePath from "node:path";
 import os from "node:os";
 import {
   query, listSessions, getSessionMessages, getSubagentMessages,
-  tagSession, renameSession, deleteSession,
+  tagSession, renameSession, deleteSession, forkSession as sdkForkSession,
   createSdkMcpServer, tool,
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -118,6 +118,36 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
   // construction because the transcript/live-log overlap it exists to fix
   // can only occur within one server process life.
   const uuidToBubbleId = new Map(); // uuid -> { text: id|null, thinking: [id,...] }
+
+  // The inverse of that pairing, for forkSession's boundary.
+  //
+  // THE TRAP THIS CLOSES. getSessionHistory labels an assistant row
+  // `knownIds?.text || entry.uuid` — so for a session this process streamed
+  // live, the id the driver (and therefore the browser) is holding is a
+  // BUBBLE id, not the transcript uuid the SDK's upToMessageId needs. The
+  // same row is keyed differently depending on whether anyone watched it
+  // happen, which is the kind of difference that works in every test and
+  // fails for the user.
+  //
+  // Normalising here rather than in the driver is the division this file
+  // already keeps with the opencode backend: the driver speaks in transcript
+  // rows, each backend knows what its own rows are made of.
+  const transcriptUuidOfEntryId = (entryId) => {
+    if (!entryId) return null;
+    const id = String(entryId);
+    for (const [uuid, ids] of uuidToBubbleId) {
+      if (ids?.text === id) return uuid;
+      if (Array.isArray(ids?.thinking) && ids.thinking.includes(id)) return uuid;
+    }
+    // The derived fallback getSessionHistory uses when the pairer missed a
+    // thinking block. Defensive: the driver only ever picks assistant rows
+    // as boundaries, so this should be unreachable.
+    const derived = /^(.*)-thinking-\d+$/.exec(id);
+    if (derived) return derived[1];
+    // Already a transcript uuid — the un-streamed case, and the common one
+    // for any session this process did not run itself.
+    return id;
+  };
 
   // Same config directory Claude Code's own session storage uses (and the
   // same real ~/.claude podprompt bind-mounts — shared with any native,
@@ -1630,6 +1660,55 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
             }
           },
         ),
+        tool(
+          "fork_session",
+          "Branch a PodPrompt session into one or more copies that carry its conversation "
+          + "EXACTLY as it stands, then diverge. The opposite trade to delegate_session: a "
+          + "delegated session starts empty and must be briefed, a branch already knows "
+          + "everything this conversation knows. "
+          + "Two uses. Explore several directions from one starting point without the first "
+          + "answer colouring the rest. Or ask one question many times over from an identical "
+          + "context — count=10 with a prompt gives ten independent answers, which is the only "
+          + "honest way to find out how much a reply actually varies. "
+          + "Branches run on their source's backend; a transcript cannot move between backends "
+          + "intact. Forking yourself cuts just BEFORE your current turn, so a branch never "
+          + "inherits the half-finished tool call that created it.",
+          {
+            source: z.string().optional()
+              .describe("Which session to branch: an @handle from list_sessions, or \"me\" for this one (the default). Another session must be idle; your own never has to be."),
+            count: z.number().optional()
+              .describe("How many branches to create, 1-8. Default 1. Every branch is identical at the moment of the split."),
+            prompt: z.string().optional()
+              .describe("Send the SAME text to every branch. Omit to create them idle, to be opened by the user or sent work later with message_session."),
+            prompts: z.array(z.string()).optional()
+              .describe("Send DIFFERENT text to each branch, one per branch — this sets the branch count, so do not also pass count. Cannot be combined with prompt."),
+            from: z.number().optional()
+              .describe("Branch from a point in the past rather than the present: a transcript entry number as shown by read_session. Omit to branch from the latest completed exchange."),
+            title: z.string().optional()
+              .describe("Base label for the branches; each is suffixed with its number."),
+            model: z.string().optional()
+              .describe("Which model the branches run on. Omit to inherit the source's. Same rule as delegate_session: an unrecognised id is rejected with the list of real ones."),
+            await: z.boolean().optional()
+              .describe("Default false: branches run in the background and report back as messages. Set true to hold your turn open until every branch has finished and get all their answers at once — which is what you want when comparing samples."),
+          },
+          async (args) => {
+            try {
+              const receipt = await messaging.fork(sessionId, {
+                source: args.source || null,
+                count: args.count,
+                prompt: args.prompt || null,
+                prompts: args.prompts || null,
+                from: args.from ?? null,
+                title: args.title || null,
+                model: args.model || null,
+                awaitResult: args.await === true,
+              });
+              return { content: [{ type: "text", text: messaging.describeForkReceipt(receipt) }] };
+            } catch (e) {
+              return { content: [{ type: "text", text: `Fork failed: ${e.message}` }] };
+            }
+          },
+        ),
       ],
     }) : null;
 
@@ -2596,6 +2675,39 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
 
     async renameSession(sessionId, title, fallbackCwd) {
       await renameSession(sessionId, title, { dir: cwdForSession(sessionId, fallbackCwd) });
+    },
+
+    // ── Forking ──────────────────────────────────────────────────────────
+    // Branch a session into a new one carrying identical history.
+    //
+    // The SDK's forkSession is a PURE FILE OPERATION: it copies the transcript
+    // into a new session file, remaps every message uuid and preserves the
+    // parentUuid chain, then hands back the new id. No turn runs. So a fork
+    // arrives as a session that already exists, is idle, and has history on
+    // disk — which is precisely the state runTurn's resume path expects, and
+    // why nothing in this file's turn machinery needs to know a fork happened.
+    // The one thing the driver must do is not mistake it for a brand-new id:
+    // see the `bootstrapped` pre-seed in driver.mjs's toolFork.
+    //
+    // WE DO NOT MINT THE ID, unlike every other session PodPrompt creates
+    // (toolDelegate's C1 comment). For claude-code the session id IS the
+    // transcript's filename, and the SDK is the thing writing that file —
+    // taking its answer is the only way the two can never disagree.
+    //
+    // `boundaryEntryId` is a history entry's own id, which for a user or
+    // assistant row is the message uuid the SDK wants. Null means "copy
+    // everything", which is only safe when the source is idle — a transcript
+    // being appended to mid-turn ends in a tool_use with no tool_result, and
+    // resuming that is a hard API error. The driver owns that judgement
+    // (forkBoundaryFor); this just does as it is told.
+    async forkSession(sessionId, { boundaryEntryId = null, title = null, fallbackCwd = null } = {}) {
+      const { sessionId: forkId } = await sdkForkSession(sessionId, {
+        dir: cwdForSession(sessionId, fallbackCwd),
+        ...(boundaryEntryId ? { upToMessageId: transcriptUuidOfEntryId(boundaryEntryId) } : {}),
+        ...(title ? { title } : {}),
+      });
+      if (!forkId) throw new Error("claude-code forked a session with no id");
+      return { sessionId: forkId };
     },
 
     // ── Model switching ──────────────────────────────────────────────────

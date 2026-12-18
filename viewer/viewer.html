@@ -978,6 +978,97 @@
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .modal-actions button.danger { color: var(--danger); border-color: var(--danger); }
 
+  /* ── Forking ────────────────────────────────────────────────────────
+     A branch is a nested row like a delegated child, and the rail alone
+     cannot say which it is, so the glyph carries the difference. Sized and
+     coloured as punctuation rather than as a badge: it is a label, not a
+     state, and nothing about it should pull the eye the way a pending
+     question does. */
+  .session-fork-mark {
+    flex-shrink: 0; margin-right: 4px; font-size: 11px;
+    color: var(--muted); opacity: .85;
+  }
+
+  /* The branch-count popover. Anchored to the Fork button the way the new
+     chat picker anchors to its own; position:fixed because the sessions
+     list scrolls and an absolutely positioned child would scroll out from
+     under its anchor. */
+  .fork-picker {
+    position: fixed; z-index: 120; width: 232px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.4);
+    font-size: 12.5px;
+  }
+  .fork-picker-head {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); margin-bottom: 6px;
+  }
+  .fork-counts { display: flex; gap: 6px; margin-bottom: 8px; }
+  .fork-count-btn {
+    flex: 1; padding: 5px 0; border-radius: 5px; cursor: pointer;
+    background: var(--code-bg); border: 1px solid var(--border); color: var(--text);
+  }
+  .fork-count-btn.sel { border-color: var(--accent); color: var(--accent); }
+  .fork-picker textarea {
+    width: 100%; box-sizing: border-box; min-height: 54px; resize: vertical;
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 5px; color: var(--text); padding: 6px; font: inherit;
+  }
+  .fork-picker-note { color: var(--muted); font-size: 11px; margin: 6px 0 8px; }
+  .fork-picker-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+  /* The compare view. Columns rather than a stack, because the whole
+     question is "did these say the same thing" and that is answered by
+     scanning across, not by scrolling. Wider than the other modals for the
+     same reason. */
+  .compare-box { width: min(1100px, 95vw); }
+  .compare-cols { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
+  .compare-col {
+    flex: 0 0 300px; display: flex; flex-direction: column;
+    border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  }
+  .compare-col-head {
+    padding: 6px 8px; background: var(--code-bg); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 6px; font-size: 12px;
+  }
+  .compare-col-head .compare-open {
+    margin-left: auto; cursor: pointer; color: var(--muted);
+    background: none; border: none; font: inherit; padding: 0;
+  }
+  .compare-col-head .compare-open:hover { color: var(--accent); }
+  .compare-col-body {
+    padding: 8px; max-height: 52vh; overflow-y: auto;
+    font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+  }
+  .compare-col-body.empty { color: var(--muted); font-style: italic; }
+
+  /* The split marker in the trunk's transcript. A rule rather than a
+     bubble: it marks a POINT between messages, and anything box-shaped
+     would read as something that was said. */
+  .fork-split {
+    display: flex; align-items: center; gap: 8px; margin: 10px 0;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .fork-split::before, .fork-split::after {
+    content: ''; flex: 1; border-top: 1px dashed var(--border);
+  }
+  .fork-split button {
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font: inherit; padding: 0;
+  }
+  .fork-split button:hover { color: var(--accent); }
+
+  /* Hover affordance on a bubble, sharing the copy button's geometry — see
+     .msg-copy-btn. Offset left of it so the two never overlap. */
+  .msg-fork-btn {
+    position: absolute; top: 22px; right: 52px; opacity: 0;
+    transition: opacity .12s; background: var(--border); color: var(--muted);
+    border: none; border-radius: 5px; padding: 3px 8px;
+    font-size: 11px; cursor: pointer;
+  }
+  .msg.assistant:hover .msg-fork-btn { opacity: 1; }
+  .msg-fork-btn:hover { background: var(--accent); color: #fff; }
+
   /* MD9: the mail interface, in the strip's LEFT half.
      It used to be a panel in the feed, anchored last. Two things killed
      that: it scrolled out of view (appended as the feed's last child, so
@@ -2649,7 +2740,7 @@ function getOrCreate(id, role, insertTop) {
 
   wrap.innerHTML = `<div class="msg-label"><span class="role-name">${labelFor(role)}</span> <span class="agent-title"></span><span class="model"></span><span class="ts"></span></div>
                     <div class="msg-body${role === 'assistant' ? ' streaming' : ''}"></div>
-                    ${role === 'assistant' ? '<button class="msg-copy-btn">copy</button>' : ''}`;
+                    ${role === 'assistant' ? '<button class="msg-copy-btn">copy</button><button class="msg-fork-btn" title="Branch the conversation from this point">fork</button>' : ''}`;
   insertFeedItem(wrap, insertTop);
 
   const body = wrap.querySelector('.msg-body');
@@ -2664,6 +2755,27 @@ function getOrCreate(id, role, insertTop) {
         copyBtn.textContent = 'copied!';
         setTimeout(() => copyBtn.textContent = 'copy', 1500);
       });
+    });
+  }
+
+  // THE POINT OF THE WHOLE FEATURE, really: branching retroactively from the
+  // moment things got interesting, rather than only from wherever the
+  // conversation has since wandered to. Lives on the bubble because that is
+  // where the user is when they realise it — hunting for an entry number in
+  // a session-level dialog would be the same operation made unusable.
+  //
+  // Sends the BUBBLE ID, not a position in the feed. The two backends both
+  // key a durable bubble by its transcript entry's own id — that is what
+  // makes a reloaded transcript land on the bubbles already on screen — so
+  // the id the browser is holding is one the driver can look straight up.
+  // A feed position could not be: the feed hides thinking and tool rows the
+  // transcript still counts, so the numbers drift apart by exactly however
+  // much the user has chosen not to look at.
+  const forkBtn = wrap.querySelector('.msg-fork-btn');
+  if (forkBtn) {
+    forkBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openForkPicker(forkBtn, { sessionId: currentSessionId }, currentSessionTitle(), id);
     });
   }
 
@@ -6238,15 +6350,26 @@ function buildSessionItem(s, wantArchived, tree = {}) {
     const tw = document.createElement('span');
     tw.className = 'session-twisty';
     tw.textContent = tree.collapsed ? '\u25B8' : '\u25BE';
-    tw.title = tree.collapsed
-      ? `Show ${tree.familyCount} delegated session${tree.familyCount === 1 ? '' : 's'}`
-      : 'Hide delegated sessions';
+    const noun = tree.kindNoun || `nested session${tree.familyCount === 1 ? '' : 's'}`;
+    tw.title = tree.collapsed ? `Show ${tree.familyCount} ${noun}` : `Hide ${noun}`;
     tw.addEventListener('click', (e) => { e.stopPropagation(); toggleFamily(s.sessionId); });
     titleEl.appendChild(tw);
   } else if (depth) {
     const sp = document.createElement('span');
     sp.className = 'session-twisty placeholder';
     titleEl.appendChild(sp);
+  }
+
+  // A branch and a delegated child are both nested rows with the same rail,
+  // and they mean very different things — one shares this conversation's
+  // whole past, the other has never seen it. One glyph is cheaper than a
+  // second visual language.
+  if (s.childKind === 'fork') {
+    const forkMark = document.createElement('span');
+    forkMark.className = 'session-fork-mark';
+    forkMark.textContent = '⑃';
+    forkMark.title = 'A branch of its parent, sharing history up to the split';
+    titleEl.appendChild(forkMark);
   }
 
   const titleTextEl = document.createElement('span');
@@ -6283,9 +6406,10 @@ function buildSessionItem(s, wantArchived, tree = {}) {
     aggBadge.className = 'session-badge session-agg'
       + (agg.severity === 3 ? ' needs-question' : '');
     if (agg.count > 1) aggBadge.textContent = String(agg.count);
+    const aggNoun = tree.kindNoun || `nested session${agg.count === 1 ? '' : 's'}`;
     aggBadge.title = agg.severity === 3
-      ? `${agg.count} delegated session${agg.count === 1 ? '' : 's'} waiting on you`
-      : `${agg.count} delegated session${agg.count === 1 ? '' : 's'} running`;
+      ? `${agg.count} ${aggNoun} waiting on you`
+      : `${agg.count} ${aggNoun} running`;
   }
   if (badge && settings.badgePosition === 'before') titleEl.appendChild(badge);
   titleEl.appendChild(titleTextEl);
@@ -6377,6 +6501,32 @@ function buildSessionItem(s, wantArchived, tree = {}) {
       });
       actions.appendChild(detachBtn);
     }
+    // Fork sits beside Detach for the same reason Detach sits here: these
+    // are the two verbs that act on a session's RELATIONSHIPS rather than on
+    // its contents, and they are opposites — one makes a branch, the other
+    // cuts one loose.
+    const forkBtn = document.createElement('button');
+    forkBtn.className = 'session-action-btn';
+    forkBtn.textContent = 'Fork';
+    forkBtn.title = 'Branch this session into copies that share its history';
+    forkBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openForkPicker(forkBtn, s, title);
+    });
+    actions.appendChild(forkBtn);
+
+    // Only offered where it means something: two or more branches cut from
+    // this session. One branch has nothing to compare against, and a family
+    // of delegated children never shared a starting point.
+    if ((tree.forkCount || 0) >= 2) {
+      const cmpBtn = document.createElement('button');
+      cmpBtn.className = 'session-action-btn';
+      cmpBtn.textContent = 'Compare';
+      cmpBtn.title = `Compare what the ${tree.forkCount} branches said`;
+      cmpBtn.addEventListener('click', (e) => { e.stopPropagation(); openCompareBranches(s, title); });
+      actions.appendChild(cmpBtn);
+    }
+
     const archiveBtn = document.createElement('button');
     archiveBtn.className = 'session-action-btn';
     archiveBtn.textContent = 'Archive';
@@ -6482,8 +6632,14 @@ function saveCollapsed() {
 // Collapsed by DEFAULT: a parent not yet recorded either way is collapsed.
 function isFamilyCollapsed(id) { return !collapsedFamilies.has(`open:${id}`); }
 function toggleFamily(id) {
+  setFamilyCollapsed(id, !isFamilyCollapsed(id));
+}
+// Split out from toggleFamily because forking needs to force a family OPEN
+// rather than flip it: families collapse by default, so a fan of eight new
+// branches would otherwise appear as nothing happening at all.
+function setFamilyCollapsed(id, collapsed) {
   const k = `open:${id}`;
-  if (collapsedFamilies.has(k)) collapsedFamilies.delete(k); else collapsedFamilies.add(k);
+  if (collapsed) collapsedFamilies.delete(k); else collapsedFamilies.add(k);
   saveCollapsed();
   renderSessionsList();
 }
@@ -6546,6 +6702,19 @@ function familyRecency(s, byParent, sortKey) {
   return Math.max(s[sortKey] || 0, ...subtreeOf(s, byParent).map((k) => k[sortKey] || 0));
 }
 
+// What to CALL the children in the disclosure triangle's tooltip. The
+// nesting itself is deliberately kind-blind — driver.mjs's isTreeChild tests
+// only for "native-task", which is exactly why forks needed no new plumbing
+// to appear here — but "Show 3 delegated sessions" is a lie about a fan of
+// branches, and the two read nothing alike to a user. Mixed families fall
+// back to the neutral word rather than picking a side.
+function familyKindNoun(kids, plural) {
+  const kinds = new Set(kids.map((k) => k.childKind || 'delegated'));
+  if (kinds.size === 1 && kinds.has('fork')) return plural ? 'branches' : 'branch';
+  if (kinds.size === 1 && kinds.has('delegated')) return plural ? 'delegated sessions' : 'delegated session';
+  return plural ? 'nested sessions' : 'nested session';
+}
+
 // Emits a row and, unless collapsed, its descendants — depth-first, so a
 // child always renders directly beneath its parent.
 function emitFamily(s, byParent, wantArchived, depth, sortKey, into) {
@@ -6554,6 +6723,10 @@ function emitFamily(s, byParent, wantArchived, depth, sortKey, into) {
   const agg = familyAggregate(s, byParent);
   into.appendChild(buildSessionItem(s, wantArchived, {
     depth, familyCount: kids.length, aggregate: agg,
+    kindNoun: familyKindNoun(kids, kids.length !== 1),
+    // The compare view only makes sense for a fan of branches cut from the
+    // same point: two of them, at least, and all of them forks.
+    forkCount: kids.filter((k) => k.childKind === 'fork').length,
     collapsed: kids.length ? isFamilyCollapsed(s.sessionId) : false,
   }));
   if (!kids.length || isFamilyCollapsed(s.sessionId)) return;
@@ -6656,6 +6829,10 @@ async function refreshSessionsList({ full = true } = {}) {
     for (const s of data.sessions || []) {
       if (s.backend) sessionBackends.set(s.sessionId, s.backend);
     }
+    // Branch markers live in the TRUNK's feed and are driven entirely by the
+    // session list (that is where parentSessionId/childKind/forkPoint
+    // arrive), so this is the only place that can know they need redrawing.
+    refreshForkMarkers();
     // The currently-viewed session may have just learned its real backend
     // for the first time (e.g. cold page load — see the boot-sequence
     // comment above window.addEventListener('load', ...)), or this refresh
@@ -6885,6 +7062,312 @@ async function unarchiveSession(sessionId) {
   }
 }
 
+
+// ── Forking ────────────────────────────────────────────────────────────
+// Branch a session into copies carrying its history, optionally asking all
+// of them the same thing at once.
+//
+// WHY A POPOVER AND NOT A PLAIN BUTTON. The useful fork is almost never one
+// branch: it is "try this three ways" or "ask this ten times and see how
+// much the answer moves". A bare Fork button would make the interesting case
+// require ten clicks and ten typed prompts, so the count and the shared
+// prompt are the control, and a single branch is just count=1.
+//
+// Only ONE picker can be open — a second Fork click elsewhere dismisses the
+// first rather than stacking, same as the new chat picker.
+let forkPickerEl = null;
+let forkPickerAwayHandler = null;
+
+function dismissForkPicker() {
+  if (forkPickerEl) { forkPickerEl.remove(); forkPickerEl = null; }
+  document.removeEventListener('keydown', onForkPickerKey, true);
+  // Tracked and removed explicitly rather than left to fire once on its
+  // own: dismissing with Cancel leaves it armed, and the next picker would
+  // then be closed by the first click anywhere — including a click on its
+  // own count buttons.
+  if (forkPickerAwayHandler) {
+    document.removeEventListener('click', forkPickerAwayHandler);
+    forkPickerAwayHandler = null;
+  }
+}
+
+function onForkPickerKey(e) {
+  if (e.key === 'Escape') { e.stopPropagation(); dismissForkPicker(); }
+}
+
+// `anchorEl` is the button clicked; `fromEntryId` is an optional transcript
+// entry id, set when the fork was started from a specific message rather
+// than from the session row.
+function openForkPicker(anchorEl, session, title, fromEntryId = null) {
+  dismissForkPicker();
+  const box = document.createElement('div');
+  box.className = 'fork-picker';
+
+  const head = document.createElement('div');
+  head.className = 'fork-picker-head';
+  head.textContent = fromEntryId === null ? 'Fork from here' : 'Fork from this message';
+  box.appendChild(head);
+
+  // Capped at 8 to match the driver's FORK_MAX_BRANCHES, which is itself the
+  // per-turn fan-out cap. Offering a tenth here that the server refuses
+  // would be a worse experience than not offering it.
+  let count = 1;
+  const counts = document.createElement('div');
+  counts.className = 'fork-counts';
+  const btns = [];
+  for (const n of [1, 3, 5, 8]) {
+    const b = document.createElement('button');
+    b.className = 'fork-count-btn' + (n === count ? ' sel' : '');
+    b.textContent = String(n);
+    b.title = n === 1 ? 'One branch' : `${n} branches, all identical at the split`;
+    b.addEventListener('click', () => {
+      count = n;
+      for (const o of btns) o.classList.toggle('sel', o === b);
+    });
+    btns.push(b);
+    counts.appendChild(b);
+  }
+  box.appendChild(counts);
+
+  const ta = document.createElement('textarea');
+  ta.placeholder = 'Ask every branch the same thing (optional)';
+  box.appendChild(ta);
+
+  const note = document.createElement('div');
+  note.className = 'fork-picker-note';
+  note.textContent = 'Leave empty to create them idle.';
+  box.appendChild(note);
+
+  const actions = document.createElement('div');
+  actions.className = 'fork-picker-actions';
+  const cancel = document.createElement('button');
+  cancel.textContent = 'Cancel';
+  cancel.addEventListener('click', dismissForkPicker);
+  const go = document.createElement('button');
+  go.textContent = 'Fork';
+  go.addEventListener('click', () => {
+    const prompt = ta.value.trim();
+    dismissForkPicker();
+    runFork(session.sessionId, { count, prompt: prompt || null, fromEntryId, title });
+  });
+  actions.appendChild(cancel); actions.appendChild(go);
+  box.appendChild(actions);
+
+  // Positioned against the anchor's viewport rect, then nudged back inside
+  // the window. A fork button on the last row of a long list would otherwise
+  // open a popover hanging off the bottom of the screen.
+  document.body.appendChild(box);
+  const r = anchorEl.getBoundingClientRect();
+  const w = box.offsetWidth, h = box.offsetHeight;
+  box.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - w - 8))}px`;
+  box.style.top = `${Math.max(8, Math.min(r.bottom + 6, window.innerHeight - h - 8))}px`;
+
+  forkPickerEl = box;
+  document.addEventListener('keydown', onForkPickerKey, true);
+  // Swallow clicks inside, so the document-level dismiss below does not
+  // close the picker the moment the user aims at it.
+  box.addEventListener('click', (e) => e.stopPropagation());
+  // Armed on the next tick so the very click that opened this picker does
+  // not immediately close it.
+  setTimeout(() => {
+    if (forkPickerEl !== box) return; // already dismissed, or superseded
+    forkPickerAwayHandler = () => dismissForkPicker();
+    document.addEventListener('click', forkPickerAwayHandler);
+  }, 0);
+  ta.focus();
+}
+
+// The title the fork picker labels branches with. The session list is the
+// only place a title lives on this side, so a session not in the last fetch
+// (a brand-new chat, say) legitimately has none — the driver falls back to
+// its own naming when handed null, which is better than inventing one here.
+function currentSessionTitle() {
+  const row = (lastSessionsResult?.sessions || [])
+    .find((s) => s.sessionId === currentSessionId);
+  if (!row) return null;
+  return row.customTitle || row.summary || row.firstPrompt || null;
+}
+
+// Marks the split in the TRUNK's transcript: a rule under the bubble a
+// branch was cut at, saying how many branches came out of it and offering to
+// open them. Without it, forking from a message two hundred lines back
+// leaves no trace anywhere in the conversation it actually happened to.
+//
+// Grafted onto bubbles that already exist, the same way refreshDelegateBubbles
+// retrofits delegate heads, and memoized in a WeakMap for the same reason:
+// this runs on every sessions refresh, and rebuilding the node each time
+// would destroy anything the user was interacting with.
+const forkMarkerUI = new WeakMap();
+
+function refreshForkMarkers() {
+  const kids = (lastSessionsResult?.sessions || [])
+    .filter((s) => s.parentSessionId === currentSessionId && s.childKind === 'fork');
+
+  // Grouped by split point, because one trunk can be branched at several
+  // different moments and each deserves its own marker. Branches cut from
+  // the tip have no forkPoint and get no marker — there is no bubble to
+  // anchor to, and "branched from the end" is what the session list already
+  // shows by nesting them.
+  const byPoint = new Map();
+  for (const k of kids) {
+    if (!k.forkPoint) continue;
+    if (!byPoint.has(k.forkPoint)) byPoint.set(k.forkPoint, []);
+    byPoint.get(k.forkPoint).push(k);
+  }
+
+  for (const [bubbleId, branches] of byPoint) {
+    const entry = msgs[bubbleId];
+    if (!entry || !entry.wrap || !entry.wrap.parentNode) continue;
+    let el = forkMarkerUI.get(entry.wrap);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'fork-split';
+      entry.wrap.parentNode.insertBefore(el, entry.wrap.nextSibling);
+      forkMarkerUI.set(entry.wrap, el);
+    }
+    const label = `⑃ ${branches.length} branch${branches.length === 1 ? '' : 'es'} from here`;
+    // Rebuilt only when the wording actually changed, so a branch finishing
+    // does not blow away a button mid-click.
+    if (el.dataset.label === label) continue;
+    el.dataset.label = label;
+    el.textContent = '';
+    const btn = document.createElement('button');
+    btn.textContent = label;
+    btn.title = branches.map((b) => b.customTitle || b.summary || '(untitled)').join('\n');
+    btn.addEventListener('click', () => {
+      if (branches.length === 1) { viewSession(branches[0].sessionId); return; }
+      openCompareBranches({ sessionId: currentSessionId }, currentSessionTitle() || 'this session');
+    });
+    el.appendChild(btn);
+  }
+}
+
+// The one call. Deliberately posts to /fork-session rather than /fork: the
+// two differ in WHO is acting, which decides whether the autonomy budget
+// applies, and the driver will not take that claim from a request body.
+async function runFork(sessionId, { count = 1, prompt = null, fromEntryId = null, title = null } = {}) {
+  if (!driverBase) return;
+  try {
+    const res = await fetch(`${driverBase}/fork-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, count, prompt, fromEntryId, title }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      alert(body.describe || body.error || 'Could not fork that session.');
+      return;
+    }
+    // Expand the trunk so the new branches are visible immediately. Families
+    // collapse by default, so without this a fork of 8 would look like
+    // nothing had happened at all.
+    setFamilyCollapsed(sessionId, false);
+    await refreshSessionsList({ full: true });
+  } catch (e) {
+    console.error('Fork failed:', e);
+    alert('Could not reach the driver to fork that session.');
+  }
+}
+
+// Side-by-side view of what each branch said. This is what makes a fan of
+// branches readable: ten of them in the sidebar is ten tabs to flip between,
+// and the question being asked ("did they agree?") is answered by scanning
+// across, never by reading each in turn.
+//
+// Shows each branch's FIRST reply after the split, which is the sample —
+// anything after it is a different conversation the user went on to have.
+async function openCompareBranches(session, title) {
+  if (!driverBase) return;
+  const rows = (lastSessionsResult?.sessions || [])
+    .filter((s) => s.parentSessionId === session.sessionId && s.childKind === 'fork');
+  if (rows.length < 2) return;
+
+  const back = document.createElement('div');
+  back.className = 'modal-backdrop';
+  const box = document.createElement('div');
+  box.className = 'modal-box compare-box';
+  const h = document.createElement('div');
+  h.className = 'modal-title';
+  h.textContent = `${rows.length} branches of "${title}"`;
+  const sub = document.createElement('div');
+  sub.className = 'modal-sub';
+  sub.textContent = 'Each branch\'s first reply after the split. They began from identical context.';
+  box.appendChild(h); box.appendChild(sub);
+
+  const cols = document.createElement('div');
+  cols.className = 'compare-cols';
+  box.appendChild(cols);
+
+  const close = () => { back.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  back.addEventListener('click', (e) => { if (e.target === back) close(); });
+  document.addEventListener('keydown', onKey);
+  const actions = document.createElement('div');
+  actions.className = 'modal-actions';
+  const done = document.createElement('button');
+  done.textContent = 'Close';
+  done.addEventListener('click', close);
+  actions.appendChild(done);
+  box.appendChild(actions);
+  back.appendChild(box);
+  document.body.appendChild(back);
+
+  // Columns are built empty and filled as each transcript arrives, in
+  // parallel. Ten sequential history fetches would leave the dialog blank
+  // for seconds; this way it fills in front of the user.
+  for (const r of rows) {
+    const col = document.createElement('div');
+    col.className = 'compare-col';
+    const chead = document.createElement('div');
+    chead.className = 'compare-col-head';
+    const name = document.createElement('span');
+    name.textContent = r.customTitle || r.summary || r.firstPrompt || '(untitled)';
+    name.style.overflow = 'hidden';
+    name.style.textOverflow = 'ellipsis';
+    name.style.whiteSpace = 'nowrap';
+    const open = document.createElement('button');
+    open.className = 'compare-open';
+    open.textContent = 'open';
+    open.title = 'Open this branch';
+    open.addEventListener('click', () => { close(); viewSession(r.sessionId); });
+    chead.appendChild(name); chead.appendChild(open);
+    const body = document.createElement('div');
+    body.className = 'compare-col-body empty';
+    body.textContent = 'loading…';
+    col.appendChild(chead); col.appendChild(body);
+    cols.appendChild(col);
+
+    fetch(`${driverBase}/session-history?sessionId=${encodeURIComponent(r.sessionId)}`
+      + `&backend=${encodeURIComponent(r.backend || '')}`)
+      .then((res) => res.json())
+      .then((data) => {
+        const hist = Array.isArray(data) ? data : (data.history || data.entries || []);
+        const text = firstReplyAfterSplit(hist, r.forkPoint);
+        body.textContent = text || 'no reply yet';
+        body.classList.toggle('empty', !text);
+      })
+      .catch(() => { body.textContent = 'could not read this branch'; });
+  }
+}
+
+// The sample a branch produced: its first assistant message after the fork
+// point. Falls back to the first assistant message outright when the branch
+// was a full copy (no split point) or when the id cannot be located —
+// showing the wrong-but-plausible first reply beats showing nothing, and the
+// "open" link is right there for anyone who needs the real transcript.
+function firstReplyAfterSplit(history, forkPoint) {
+  if (!Array.isArray(history) || !history.length) return '';
+  let start = 0;
+  if (forkPoint) {
+    const at = history.findIndex((h) => h && h.id === forkPoint);
+    if (at >= 0) start = at + 1;
+  }
+  for (let i = start; i < history.length; i++) {
+    const h = history[i];
+    if (h && h.role === 'assistant' && String(h.text || '').trim()) return String(h.text);
+  }
+  return '';
+}
 
 // Returns { keep: [ids] } or null if cancelled. Checkboxes start pre-checked
 // for "delete" exactly when the child has no user turns; roster children are

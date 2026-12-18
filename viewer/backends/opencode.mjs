@@ -190,6 +190,22 @@ export function createOpenCodeBackend({
   // it in the transcript.
   const blockId = (kind, d) => `${kind}:${d.assistantMessageID || "msg"}:${d.ordinal ?? 0}`;
 
+  // The inverse of blockId, for forkSession's boundary. An assistant row's
+  // id is `${kind}:${assistantMessageID}:${ordinal}`; a user row's id is the
+  // server's message id already, and a tool row's is a call id that is not a
+  // message at all. Only the first two are ever handed here (the driver picks
+  // boundaries from user/assistant rows only, see forkBoundaryFor), so the
+  // fall-through returns the input unchanged rather than guessing.
+  //
+  // Split from the RIGHT on purpose: the kind prefix is a fixed word but a
+  // message id is opaque and may itself contain a colon, so counting from the
+  // left would truncate it at the first one.
+  const messageIdOfEntryId = (entryId) => {
+    if (!entryId) return null;
+    const m = /^(?:text|reasoning):(.+):\d+$/.exec(String(entryId));
+    return m ? m[1] : String(entryId);
+  };
+
   // A model's context window, cached. Needed to turn OpenCode's raw token
   // counts into the percentage the viewer's context bar wants, and it never
   // changes for a given model -- so it is fetched once rather than on every
@@ -1114,6 +1130,36 @@ export function createOpenCodeBackend({
   // Separate from the backend method because the ROSTER needs it too: a
   // sub-agent's transcript is fetched here when its work ends, and the
   // method below is only the contract's front door onto the same thing.
+  // Translate an INCLUSIVE boundary (the message the branch should keep)
+  // into the EXCLUSIVE one the fork endpoint wants (the first message it
+  // should drop) — i.e. the message immediately after it.
+  //
+  // Returns null for "no boundary", which the caller sends as a full copy.
+  // Two cases land there and both are correct: no boundary was asked for,
+  // and the boundary names the LAST message, where "keep everything up to
+  // and including the end" is a full copy by definition.
+  //
+  // Costs one extra request per fork. Worth it: the alternative is making
+  // the driver track each backend's off-by-one, which is exactly the kind
+  // of per-backend knowledge the boundary normalisation exists to contain.
+  async function exclusiveBoundaryAfter(realId, inclusiveMessageId) {
+    if (!inclusiveMessageId) return null;
+    const rows = await pageAll(`/api/session/${realId}/message`,
+      `the message list of ${realId}`, 20000);
+    const ordered = [...(rows || [])].reverse(); // newest-first from the server
+    const at = ordered.findIndex((m) => (m.info || m)?.id === inclusiveMessageId);
+    // Not found: fall back to a full copy rather than guessing. A branch
+    // with too much history still works; one cut at an id the server does
+    // not recognise may not be cut at all, silently.
+    if (at < 0) {
+      console.error(`[opencode] fork boundary ${inclusiveMessageId} is not in`
+        + ` ${realId}'s messages; copying the whole transcript instead`);
+      return null;
+    }
+    const next = ordered[at + 1];
+    return next ? ((next.info || next).id || null) : null;
+  }
+
   async function transcriptOf(realId, label = realId) {
     let rows;
     try {
@@ -1454,6 +1500,63 @@ export function createOpenCodeBackend({
     async renameSession(sessionId, title) {
       await api(`/api/session/${requireRealId(sessionId)}`, { method: "PATCH", body: { title } });
       return { ok: true };
+    },
+
+    // ── Forking ──────────────────────────────────────────────────────────
+    // Branch a session, server-side. OpenCode stores a fork as a POINTER plus
+    // a boundary into its parent (the session row's fork_session_id /
+    // fork_boundary columns) rather than as a copy, so this stays O(1)
+    // however long the transcript is -- unlike claude-code, where the same
+    // operation duplicates a JSONL file.
+    //
+    // THE SERVER MINTS THE ID here too, for the same reason ensureSession
+    // never offers one (see its header). So the client id is minted on this
+    // side and paired immediately; the driver persists that pairing through
+    // noteRealSessionId so it survives a restart.
+    //
+    // `boundaryEntryId` arrives as one of OUR history entry ids, because the
+    // driver picks it out of getSessionHistory's output and has no way to
+    // know what a given backend's rows are keyed by. For a user row that is
+    // already the server's message id. For an assistant row it is a composite
+    // blockId (`${kind}:${assistantMessageID}:${ordinal}`, see blockId near
+    // the top of this file), so the message id has to be dug back out of it.
+    // Normalising HERE rather than making the driver understand both shapes
+    // is the same division the rest of this file keeps: the driver speaks in
+    // transcript rows, each backend knows what its own rows are made of.
+    async forkSession(sessionId, { boundaryEntryId = null, title = null } = {}) {
+      const realId = requireRealId(sessionId);
+      // MEASURED against 2.2.7, and the two backends disagreed: `before` is
+      // EXCLUSIVE of the message it names, while claude-code's
+      // upToMessageId is inclusive of it. Forking at an assistant reply
+      // therefore produced a branch holding the question and not the answer
+      // — a branch that looked plausible in the session list and had lost
+      // the exchange the user was pointing at.
+      //
+      // Inclusive is the semantics the driver promises ("history up to the
+      // split point" means up to AND INCLUDING the row you clicked), so the
+      // adjustment belongs here rather than in a caller that would then
+      // have to know which backend it was talking to. Shifting one message
+      // later is the whole fix: `before` the NEXT message keeps this one.
+      const before = await exclusiveBoundaryAfter(realId, messageIdOfEntryId(boundaryEntryId));
+      const forked = await api(`/api/session/${realId}/fork`, {
+        method: "POST",
+        body: { ...(before ? { before } : {}) },
+      });
+      const realForkId = forked?.id;
+      if (!realForkId) throw new Error("OpenCode forked a session with no id");
+      // Minted the same way delegation mints one (driver.mjs's C1 comment):
+      // an `oc-` prefix keeps our ids distinguishable from the server's own
+      // `ses_...`, which several resolvers rely on.
+      const clientId = `oc-${randomUUID()}`;
+      remember(clientId, realForkId);
+      if (title) {
+        // Best effort, and deliberately not awaited into the failure path: a
+        // fork that exists under a dull title is a far better outcome than a
+        // fork the caller is told did not happen.
+        api(`/api/session/${realForkId}`, { method: "PATCH", body: { title } })
+          .catch((e) => console.error(`[opencode] could not title fork ${clientId}:`, e.message));
+      }
+      return { sessionId: clientId, realSessionId: realForkId };
     },
 
     // THE SHAPE IS THE CONTRACT, exactly as it is for listSessions. The

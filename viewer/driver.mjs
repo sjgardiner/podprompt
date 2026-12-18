@@ -641,6 +641,8 @@ const backendHooks = {
     systemPrompt: () => messagingSystemPrompt({ prefix: "mcp__podprompt__" }),
     readSession: (fromSessionId, args) => toolReadSession(fromSessionId, args),
     renderReadSession,
+    fork: (fromSessionId, args) => toolFork(fromSessionId, args),
+    describeForkReceipt,
   },
 };
 const backends = {
@@ -891,11 +893,12 @@ function registerChildSession(childId, info) {
     rel: "parent",
     parent: info.parent,
     backend: info.backend || prev.backend || null,
-    // "native-task" (both backends) | "delegated" (toolDelegate) | null
-    // (legacy rows predating the field). HD1's isRosterChild/isTreeChild
-    // split keys off this, and the ONLY value either tests for is
-    // "native-task" — so a null or unrecognised kind lands on the tree side,
-    // which is the recoverable direction.
+    // "native-task" (both backends) | "delegated" (toolDelegate) |
+    // "fork" (toolFork) | null (legacy rows predating the field). HD1's
+    // isRosterChild/isTreeChild split keys off this, and the ONLY value
+    // either tests for is "native-task" — so a null or unrecognised kind
+    // lands on the tree side, which is the recoverable direction, and which
+    // is why "fork" needed no change to either predicate.
     childKind: info.childKind || prev.childKind || null,
     subagentType: info.subagentType ?? prev.subagentType ?? null,
     description: info.description ?? prev.description ?? null,
@@ -914,6 +917,22 @@ function registerChildSession(childId, info) {
     // promotion could reset it, promote→delegate→promote would recurse
     // unbounded with depth never climbing past one.
     createdBy: prev.createdBy || info.createdBy || info.parent,
+    // Fork provenance. Carried EXPLICITLY, like parentTurnId above and for
+    // the same reason — this function builds its row field by field, so a
+    // field merely passed in `info` is dropped silently.
+    //
+    // forkedFrom duplicates `parent` the day a fork is created, and stops
+    // doing so the moment the branch is detached: promotion clears the
+    // parent edge, and "where this conversation was cut from" is a fact
+    // about its history that detaching does not change. Written once for
+    // that reason.
+    //
+    // forkPoint is the source history entry the branch was cut at, or null
+    // for a full copy. Kept so the viewer can mark the split in the trunk's
+    // transcript without re-deriving it, and so a branch can say what it
+    // actually inherited rather than implying it saw everything.
+    forkedFrom: prev.forkedFrom ?? info.forkedFrom ?? null,
+    forkPoint: prev.forkPoint ?? info.forkPoint ?? null,
   };
   saveSessionRelations();
   // A brand-new sub-agent is exactly when the roster button should appear,
@@ -2527,12 +2546,13 @@ function messagingSystemPrompt({ prefix = "" } = {}) {
     "This session runs inside PodPrompt, which shows the user a list of chat sessions."
     + " Other sessions are reachable from here and are addressed by @handle.",
     "",
-    "Four tools act on PodPrompt sessions:",
+    "Five tools act on PodPrompt sessions:",
     `  ${t("list_sessions")}    — find another session's @handle`,
     `  ${t("message_session")}  — send a message to one`,
     `  ${t("delegate_session")} — create a NEW session on a chosen backend`
     + " (claude-code or opencode) and give it work",
     `  ${t("read_session")}     — read a session's transcript, including your own`,
+    `  ${t("fork_session")}     — branch a session into copies that share its history`,
     "",
     // Framed by WHEN each route is right, never by what each is not. An
     // earlier draft said "a PodPrompt session is not a sub-agent", which
@@ -2546,6 +2566,19 @@ function messagingSystemPrompt({ prefix = "" } = {}) {
     + ` ${t("delegate_session")} also accepts await=true for that case. If the user says`
     + ' "sub-agent" while naming another backend or model, they mean'
     + ` ${t("delegate_session")}.`,
+    "",
+    // The distinction worth spelling out, because the two tools look alike
+    // from the outside and the difference is entirely in what the new
+    // session KNOWS. Delegation's prompt has to carry the context; a fork's
+    // does not, because the branch was there for all of it.
+    `${t("fork_session")} is the other way to get a new session, and the opposite trade:`
+    + ` where ${t("delegate_session")} starts an EMPTY session you must brief, a fork starts`
+    + " one that already shares this conversation's history up to the moment it was cut."
+    + " Use it to try several directions from the same starting point without the first"
+    + " answer colouring the next, or to ask one question many times over from an identical"
+    + " context (count=10 gives ten independent answers, which is the only honest way to see"
+    + " how much a reply varies). Branches run on the same backend as their source —"
+    + " a transcript cannot move between backends intact.",
     "",
     "When the user refers to another session or chat, mentions an @handle, or asks you to"
     + ` message, ask or tell one, use ${t("list_sessions")} to find it and`
@@ -2803,6 +2836,437 @@ async function finalAssistantText(childId) {
     console.error(`[driver] could not read delegated child ${childId} transcript:`, e.message);
     return null;
   }
+}
+
+// ── Forking ──────────────────────────────────────────────────────────────
+// fork: branch one session into N that carry its history identically up to a
+// chosen point, then diverge. Distinct from delegation in the one way that
+// matters — a delegated child starts EMPTY and has to be told everything in
+// its prompt, while a branch starts knowing exactly what its trunk knew.
+//
+// Two uses, and the design serves both deliberately:
+//   * exploring alternatives from a known state, without the answers to one
+//     contaminating the others;
+//   * sampling the SAME question many times from one context, which is only
+//     meaningful if every branch really is identical — hence "identical up to
+//     a point" being a property this code has to preserve rather than
+//     approximate. (A text replay of the transcript, the way promotion seeds
+//     a sub-agent, would not be: different tokens, different system prompt,
+//     dead cache. See buildPromotedSeed for what we are deliberately NOT
+//     doing here.)
+//
+// Branches are registered as ordinary parent-edge children with
+// childKind "fork". That is what makes them nest in the session list, cascade
+// on archive/delete/abort, and inherit cwd and auto-approve — all of it
+// already built, none of it fork-specific. A 10-branch sampling run is one
+// experiment, and wants to be archived, aborted and deleted as one thing.
+const FORK_MAX_BRANCHES = FANOUT_CAP_PER_TURN;
+
+// Is the row at `i` a safe place to cut?
+//
+// MEASURED, not assumed — cutting anywhere else produces a branch that looks
+// fine in the session list and is quietly broken. Forking a real session at
+// its first assistant row gave a transcript ending on a thinking block with
+// no answer; resuming it made the harness inject "Continue from where you
+// left off", and the branch's whole context was then that non-exchange.
+//
+// Only an assistant row that ENDS A TURN is safe, and there are two ways to
+// be unsafe:
+//
+//   * A thinking row or a tool row. Their ids are a synthesised id and a
+//     call id — neither names a message a backend can cut at.
+//   * An assistant row with more of its own turn still to come. The cut is
+//     INCLUSIVE of the whole underlying message, so an assistant message
+//     carrying both text and a tool_use takes the tool_use with it, and a
+//     tool_use with no tool_result cannot be resumed at all: the API
+//     rejects the unanswered call outright. A tool row following this one
+//     is exactly that situation.
+//
+// The last assistant row before a user row (or before the end of an idle
+// transcript) is the one that satisfies both: the model stopped calling
+// tools, which is why the turn ended.
+function isForkBoundaryRow(history, i) {
+  if (history[i]?.role !== "assistant") return false;
+  for (let j = i + 1; j < history.length; j++) {
+    const role = history[j]?.role;
+    if (role === "thinking") continue;  // same turn, carries nothing that must be answered
+    if (role === "user") return true;   // the turn finished and the user replied to it
+    return false;                       // a tool call or more output: the turn is still going
+  }
+  return true;                          // nothing follows, so the turn is over
+}
+
+// Deliberately NOT historyFor(): that one asks for `deep: true`, which folds
+// sub-agent transcripts into the result. Those rows carry ids from a
+// different file entirely, so a boundary picked out of one would name a
+// message the fork operation cannot find. Shallow is not a limitation here,
+// it is the correct question — "where in THIS transcript do we cut".
+async function forkHistoryFor(sessionId) {
+  const st = sessions.get(sessionId);
+  const backend = st?.backend
+    || getBackend(resolvedBackendId(sessionId) || defaultBackendId());
+  const hist = await backend.getSessionHistory(
+    sessionId, st?.cwd, sessionRelations[sessionId] || null);
+  return Array.isArray(hist) ? hist : [];
+}
+
+// Where to cut. Returns a history entry id the backend can map to its own
+// message id, or null meaning "copy the whole transcript".
+//
+// THE HAZARD THIS EXISTS FOR. A transcript that is being appended to right
+// now ends mid-turn, in a tool_use with no tool_result yet. Copy that and the
+// branch cannot be resumed at all — the API rejects the unanswered call
+// outright. So a full copy is only ever safe for an IDLE source.
+//
+// Which makes self-forking the interesting case, because a session asking to
+// fork itself is by definition mid-turn: the fork_session call is a step of
+// the very turn that would be copied. `excludeLiveTurn` cuts before that
+// turn's own user message instead, so branches begin from the conversation as
+// it stood just before the request. That is also the semantics a caller
+// wants: a branch should not inherit the tool call that created it.
+async function forkBoundaryFor(sourceId, { entryNumber = null, entryId = null, excludeLiveTurn = false } = {}) {
+  const history = await forkHistoryFor(sourceId);
+  if (!history.length) return { ok: false, reason: "empty-source" };
+
+  // Walks BACK from wherever was asked for to the nearest row that is safe
+  // to cut at. Backwards rather than forwards on purpose: a branch carrying
+  // slightly less than was asked for is a branch that works, while one
+  // carrying slightly more may not resume at all.
+  const snap = (end) => {
+    for (let i = Math.min(end, history.length - 1); i >= 0; i--) {
+      if (history[i]?.id && isForkBoundaryRow(history, i)) {
+        return { ok: true, id: history[i].id, index: i };
+      }
+    }
+    return { ok: false, reason: "no-boundary" };
+  };
+
+  // The ceiling is the last row a branch may contain. Everything after it
+  // belongs to the turn in flight.
+  let ceiling = history.length - 1;
+  if (excludeLiveTurn) {
+    let lastUser = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i]?.role === "user") { lastUser = i; break; }
+    }
+    // Nothing before the live turn means there is no conversation to branch
+    // — the caller is on its first turn and a fork of it would be an empty
+    // session, which is just a new chat.
+    if (lastUser <= 0) return { ok: false, reason: "no-boundary" };
+    ceiling = lastUser - 1;
+  }
+
+  // By id first. This is the browser's route in: it holds a bubble's id,
+  // which IS its transcript entry's id on both backends, so there is nothing
+  // to translate and nothing to drift. A position could not be used from
+  // there — the feed hides thinking and tool rows that the transcript still
+  // counts, so feed position and entry number disagree by however much the
+  // user has chosen not to look at.
+  if (entryId) {
+    const at = history.findIndex((h) => h && h.id === entryId);
+    if (at < 0) return { ok: false, reason: "bad-boundary", entries: history.length };
+    return snap(Math.min(at, ceiling));
+  }
+
+  if (entryNumber !== null && entryNumber !== undefined) {
+    const n = Number(entryNumber);
+    if (!Number.isInteger(n) || n < 1 || n > history.length) {
+      return { ok: false, reason: "bad-boundary", entries: history.length };
+    }
+    // Clamped, not rejected: a self-forking caller reads its own entry
+    // numbers out of read_session, which shows it the live turn too. Asking
+    // for a boundary inside that turn is an easy and honest mistake, and the
+    // nearest safe cut is obviously what was meant.
+    return snap(Math.min(n - 1, ceiling));
+  }
+  // Idle source, no boundary asked for: copy everything. Passing null rather
+  // than the last row's id matters — a full copy is the backends' own cheap
+  // path, and on opencode it is the difference between a pointer and a slice.
+  if (!excludeLiveTurn) return { ok: true, id: null, index: history.length - 1 };
+  return snap(ceiling);
+}
+
+// `metered` is false for forks the USER clicked, true for forks a model
+// asked for. Only the second kind spends the autonomy budget or counts
+// against the per-turn fan-out: a human clicking Fork is the input those
+// limits exist to measure the absence of, not an instance of it.
+async function toolFork(fromSessionId, {
+  source = null, count = 1, prompt = null, prompts = null,
+  from = null, fromEntryId = null, title = null, model = null,
+  awaitResult = false, metered = true,
+} = {}) {
+  const callerState = sessions.get(fromSessionId);
+
+  // ── Which session are we branching? ──────────────────────────────────
+  const isSelf = !source || source === "me" || source === "self";
+  let sourceId = fromSessionId;
+  if (!isSelf) {
+    const resolved = peers.resolve(source);
+    if (!resolved.ok) return { ok: false, reason: resolved.reason, session: source };
+    if (resolved.ref.realm !== LOCAL_REALM) return { ok: false, reason: "unknown-realm", session: source };
+    sourceId = resolved.ref.id;
+    // Same fence reading uses: a session switched off from other sessions
+    // did not mean "except for copying me wholesale".
+    const peer = peers.get(sourceId);
+    if (peer && peer.messageable === false) return { ok: false, reason: "not-messageable", session: source };
+  }
+
+  // A fork is ALWAYS same-backend. Cross-backend was considered and rejected:
+  // there is no way to move a transcript between the two that preserves it
+  // (different system prompts, tool schemas the other side has no definition
+  // for, thinking-block signatures that will not validate), so the honest
+  // options were an exact fork on one backend or a lossy replay pretending to
+  // be one. Nothing here takes a `backend` argument for that reason.
+  const backendId = resolvedBackendId(sourceId) || defaultBackendId();
+  const backend = backends[backendId];
+  if (!backend || typeof backend.forkSession !== "function") {
+    return { ok: false, reason: "cannot-fork", backend: backendId };
+  }
+
+  // ── How many branches, and what do they get asked? ───────────────────
+  const promptList = Array.isArray(prompts)
+    ? prompts.map((p) => String(p ?? "").trim()).filter(Boolean)
+    : null;
+  const singlePrompt = prompt === null || prompt === undefined ? "" : String(prompt).trim();
+  if (promptList && promptList.length && singlePrompt) return { ok: false, reason: "prompt-conflict" };
+  const wantCount = promptList && promptList.length
+    ? promptList.length
+    : Math.trunc(Number(count) || 1);
+  if (!Number.isInteger(wantCount) || wantCount < 1 || wantCount > FORK_MAX_BRANCHES) {
+    return { ok: false, reason: "count-range", max: FORK_MAX_BRANCHES };
+  }
+  const prompting = !!(promptList?.length || singlePrompt);
+  const promptFor = (i) => (promptList?.length ? promptList[i] : singlePrompt);
+
+  const srcState = sessions.get(sourceId);
+  // Another session's live turn we can simply refuse — unlike our own, there
+  // is no sensible earlier cut to fall back to, because the caller did not
+  // ask about a point in history, it asked for "that session as it is".
+  if (!isSelf && srcState?.turnInFlight) return { ok: false, reason: "source-busy", session: source };
+
+  let wantModel = model === null || model === undefined ? "" : String(model).trim();
+  if (wantModel) {
+    const resolved = await resolveModelId(backendId, wantModel);
+    if (!resolved.ok) {
+      return {
+        ok: false, reason: "unknown-model",
+        backend: backendId, model: wantModel, available: resolved.available,
+      };
+    }
+    wantModel = resolved.id;
+  }
+
+  if (creationDepthExceeded(sourceId)) {
+    return { ok: false, reason: "depth-cap", max: MAX_CREATION_DEPTH };
+  }
+
+  if (metered) {
+    // Charged for the whole fan at once. See noteFanout's `n`.
+    const fan = noteFanout(callerState, wantCount);
+    if (!fan.ok) return { ok: false, reason: fan.reason, cap: fan.cap };
+  }
+
+  // ── Where do we cut? ─────────────────────────────────────────────────
+  // Resolved BEFORE the budget is charged: a bad boundary is a free mistake,
+  // the same way a wrong model id is in toolDelegate.
+  // The test is whether the transcript is BEING WRITTEN, not who asked. A
+  // self-fork is always mid-turn (the tool call is a step of the caller's own
+  // turn) so this is always true there, but it is equally true of a user
+  // clicking Fork on a session that happens to be running — and that one
+  // should get the same safe cut rather than a refusal.
+  const boundary = await forkBoundaryFor(sourceId, {
+    entryNumber: from ?? null,
+    entryId: fromEntryId || null,
+    excludeLiveTurn: !!srcState?.turnInFlight,
+  });
+  if (!boundary.ok) return { ok: false, reason: boundary.reason, entries: boundary.entries };
+
+  if (metered && prompting) {
+    // Checked as a block first, then charged one at a time. The pre-check is
+    // what keeps a fan of eight from being half-funded: the loop below can
+    // still fail partway if another session spends concurrently, and those
+    // units are genuinely gone, but that window is small and only reachable
+    // when the budget was nearly out anyway.
+    const status = autonomy.status();
+    if (status.remaining !== null && status.remaining < wantCount) {
+      return { ok: false, reason: "fork-budget", need: wantCount, remaining: status.remaining };
+    }
+    for (let i = 0; i < wantCount; i++) {
+      const charged = autonomy.chargeAutomaticTurn();
+      if (!charged.ok) {
+        return { ok: false, reason: charged.reason, count: charged.count, pauseAfter: charged.pauseAfter };
+      }
+    }
+  }
+
+  // ── Create the branches ──────────────────────────────────────────────
+  const baseTitle = String(
+    title
+    || peers.get(sourceId)?.title
+    || sessionRelations[sourceId]?.description
+    || srcState?.rootPromptText
+    || "session",
+  ).slice(0, 60);
+  const chosenModel = wantModel || srcState?.model || preSeeds.get(sourceId)?.model || null;
+
+  // The trunk has to be addressable for its branches' reports to reach it.
+  peers.ensure(sourceId, {
+    backend: backendId,
+    title: peers.get(sourceId)?.title || srcState?.rootPromptText || null,
+  });
+
+  const branches = [];
+  const failures = [];
+  for (let i = 0; i < wantCount; i++) {
+    const branchTitle = `${baseTitle} fork ${i + 1}`.slice(0, 80);
+    let created;
+    try {
+      created = await backend.forkSession(sourceId, {
+        boundaryEntryId: boundary.id,
+        title: branchTitle,
+        fallbackCwd: srcState?.cwd || null,
+      });
+    } catch (e) {
+      console.error(`[driver] fork ${i + 1}/${wantCount} of ${sourceId} failed:`, e.message);
+      failures.push(e.message);
+      continue;
+    }
+    const forkId = created?.sessionId;
+    if (!forkId) { failures.push("backend returned no session id"); continue; }
+
+    registerChildSession(forkId, {
+      parent: sourceId,
+      backend: backendId,
+      childKind: "fork",
+      description: branchTitle,
+      createdBy: sourceId,
+      forkedFrom: sourceId,
+      forkPoint: boundary.id || null,
+      // opencode mints its own id and hands back the pairing; claude-code's
+      // id IS ours, so there is nothing native to record.
+      ...(created.realSessionId ? { native: { realSessionId: created.realSessionId } } : {}),
+    });
+    if (created.realSessionId) noteRealSessionId(forkId, created.realSessionId);
+    peers.ensure(forkId, { title: branchTitle, backend: backendId });
+    // bootstrapped: this session's transcript already exists. See preSeeds.
+    preSeeds.set(forkId, {
+      ...(preSeeds.get(forkId) || {}),
+      bootstrapped: true,
+      ...(chosenModel ? { model: chosenModel } : {}),
+    });
+    branches.push({
+      sessionId: forkId,
+      handle: `@${peers.get(forkId)?.handle || forkId}`,
+      title: branchTitle,
+    });
+  }
+
+  if (!branches.length) {
+    return { ok: false, reason: "fork-failed", error: failures[0] || "no branches were created" };
+  }
+
+  const common = {
+    ok: true,
+    branches,
+    backend: backendId,
+    source: `@${peers.get(sourceId)?.handle || sourceId}`,
+    sourceSessionId: sourceId,
+    forkPoint: boundary.id || null,
+    failed: failures.length,
+    remaining: autonomy.status().remaining,
+  };
+
+  // A fork with no prompt is a perfectly good outcome: the branches exist,
+  // idle, carrying the trunk's history, and the user can take any of them
+  // somewhere different by hand. Nothing is charged for that, because no
+  // turn runs.
+  if (!prompting) return { ...common, prompted: false, awaited: false };
+
+  // Waiters are registered BEFORE any turn starts, for the same race
+  // toolDelegate documents: a branch that finishes immediately would
+  // otherwise resolve before anything was listening.
+  const waiters = awaitResult ? branches.map((b) => awaitTurnEnd(b.sessionId)) : [];
+  branches.forEach((b, i) => {
+    const started = startTurn(b.sessionId, promptFor(i), {
+      source: "fork",
+      origin: `fork:@${peers.get(sourceId)?.handle || sourceId}`,
+      backendId,
+      // A fork the user clicked is their action, not autonomous work — same
+      // standing as clicking Deliver on a parked message.
+      ...(metered ? {} : { userDirected: true }),
+    });
+    b.started = !!started.ok;
+    if (!started.ok) b.reason = started.reason;
+  });
+
+  if (!awaitResult) {
+    // Each branch reports home exactly as a delegated child does, through
+    // the durable expectations row rather than an in-memory promise.
+    //
+    // ONLY FOR A MODEL'S FORK. A model that spawned branches and ended its
+    // turn has no other way to learn what they said. A user watching the
+    // session list does, and wiring reports up for them would mean eight
+    // branches waking the trunk eight times and starting eight turns in a
+    // session the user was reading — autonomous work nobody asked for, as
+    // the direct result of a button click.
+    if (metered) {
+      for (const b of branches) if (b.started) expectations.record(b.sessionId, fromSessionId);
+    }
+    return { ...common, prompted: true, awaited: false };
+  }
+
+  // Blocking: every branch run to completion, in parallel. Parallel is the
+  // whole point — sampling one context ten times sequentially would take ten
+  // times as long for an answer that is only interesting as a set.
+  await Promise.all(branches.map(async (b, i) => {
+    if (!b.started) return;
+    const outcome = await awaitTerminalTurnEnd(b.sessionId, waiters[i]);
+    b.outcome = outcome?.reason || "completed";
+    b.text = await finalAssistantText(b.sessionId);
+  }));
+  return { ...common, prompted: true, awaited: true, remaining: autonomy.status().remaining };
+}
+
+// What the model reads back from fork_session. Separate from describeReceipt
+// because the success case has a genuinely different shape — a list of
+// branches rather than one delivery — but failures fall through to the shared
+// table so the two tools never explain the same refusal differently.
+function describeForkReceipt(receipt) {
+  if (receipt.ok) {
+    const where = receipt.forkPoint
+      ? "They carry its history up to the split point"
+      : "They carry its full history";
+    const lines = receipt.branches.map((b) => {
+      if (!receipt.prompted) return `  ${b.handle}`;
+      if (!b.started) return `  ${b.handle} — did not start (${b.reason || "unknown"})`;
+      if (!receipt.awaited) return `  ${b.handle} — running`;
+      return `  ${b.handle} [${b.outcome}]\n${b.text || "(no text output)"}`;
+    }).join("\n");
+    const head = `Forked ${receipt.source} into ${receipt.branches.length} branch`
+      + `${receipt.branches.length === 1 ? "" : "es"} on ${receipt.backend}.`
+      + ` ${where}.`
+      + (receipt.failed ? ` ${receipt.failed} branch(es) could not be created.` : "");
+    const tail = receipt.prompted && !receipt.awaited
+      ? "\n\nThey are running now; each reports back as a message when it finishes."
+      : !receipt.prompted
+        ? "\n\nThey are idle. Send one work with message_session, or let the user open them."
+        : "";
+    return `${head}\n\n${lines}${tail}`;
+  }
+  const why = {
+    "cannot-fork": `The ${receipt.backend} backend cannot fork sessions.`,
+    "count-range": `count must be between 1 and ${receipt.max}.`,
+    "prompt-conflict": "Pass either prompt (same question to every branch) or prompts (one each), not both.",
+    "source-busy": `${receipt.session} is running a turn. A transcript being written cannot be copied safely — wait for it to finish.`,
+    "empty-source": "That session has no transcript yet, so there is nothing to branch.",
+    "no-boundary": "There is no completed exchange to branch from yet — this is the first turn.",
+    "bad-boundary": `No such entry to fork at. The transcript has ${receipt.entries} entries; use read_session to find the one you mean.`,
+    "fork-failed": `The backend could not fork that session: ${receipt.error}`,
+    "fork-budget": `Not enough budget for ${receipt.need} branches (${receipt.remaining} steps left). Ask for fewer.`,
+    "depth-cap": `Fork refused: already ${receipt.max} levels deep. Branch something nearer the trunk.`,
+    "fanout-cap": `Too many sessions spawned in one turn (limit ${receipt.cap}). Ask for fewer branches.`,
+  }[receipt.reason];
+  return why || describeReceipt(receipt, "that session");
 }
 
 // Async delegation: when the child finishes, its report is delivered to the
@@ -3205,9 +3669,16 @@ function creationDepthExceeded(parentSessionId) {
 // Per-TURN fan-out, tracked on the session's live state rather than the
 // chain: it bounds breadth at the moment of spawning, which is a different
 // question from how much a chain has left overall.
-function noteFanout(state) {
+// `n` is how many sessions this one call is about to spawn. It exists for
+// toolFork, which creates a whole fan of branches in a single call: charging
+// that as one would let `count: 8` walk straight through a cap of 4. Counted
+// up front rather than per branch so the refusal lands BEFORE anything is
+// created — a half-built fan of branches is worse than none, because the
+// caller is told it failed while the sessions are already there.
+function noteFanout(state, n = 1) {
   if (!state) return { ok: false, reason: "no-session" };
-  state.fanoutThisTurn = (state.fanoutThisTurn || 0) + 1;
+  const want = Math.max(1, Number(n) || 1);
+  state.fanoutThisTurn = (state.fanoutThisTurn || 0) + want;
   if (state.fanoutThisTurn > FANOUT_CAP_PER_TURN) {
     return { ok: false, reason: "fanout-cap", cap: FANOUT_CAP_PER_TURN };
   }
@@ -3346,6 +3817,10 @@ function writeOpencodeConfigDoc() {
       permission: {
         "podprompt-message": "ask",
         "podprompt-delegate": "ask",
+        // Forking spends real money — a fan of eight branches is eight turns
+        // against the same context — and creates eight sessions the user did
+        // not ask for by hand. It belongs on the same footing as delegation.
+        "podprompt-fork": "ask",
       },
       instructions: [OPENCODE_INSTRUCTIONS_DOC],
     }, null, 2));
@@ -3664,7 +4139,16 @@ gatherAllSessions(false).catch((e) => console.error("[driver] startup session-ba
 // deliberately NOT persisted to disk across a driver restart: a bypass of
 // every tool-permission prompt should have to be re-armed by a human, not
 // silently restored by a process coming back up.
-const preSeeds = new Map(); // sessionId -> { model?, mode?, autoApprove? }
+//
+// `bootstrapped` joined them for forking. Every other session PodPrompt
+// knows about is either brand new (no transcript yet) or one the backend
+// already listed, and claude-code's runTurn resolves that ambiguity by
+// trying create-mode and retrying on "Session ID is already in use". A fork
+// is the one case that is neither: the id has never been seen, yet its
+// transcript already exists on disk the moment it is minted. Left to guess,
+// every branch would burn a doomed subprocess before retrying — eight of
+// them for a fan of eight. This says so up front instead.
+const preSeeds = new Map(); // sessionId -> { model?, mode?, autoApprove?, bootstrapped? }
 
 // Explicit /set-model picks, persisted to disk so they survive a driver.mjs
 // restart — in-memory `state.model`/`preSeeds` alone do not, and a session's
@@ -3721,6 +4205,30 @@ function persistModelPick(sessionId, model) {
   }
 }
 
+// Drop rows for sessions that no longer exist. Called from
+// forgetSessionRelations, which is the one place that knows a session is
+// gone for good; left alone the file grows forever, and a recycled id would
+// inherit a stranger's model.
+function forgetModelPicks(ids) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
+  } catch {
+    return; // nothing written yet, or corrupt — either way nothing to forget
+  }
+  let changed = false;
+  for (const id of ids) {
+    if (Object.prototype.hasOwnProperty.call(data, id)) { delete data[id]; changed = true; }
+  }
+  if (!changed) return;
+  try {
+    writeFileSync(`${MODEL_PICKS_FILE}.tmp`, JSON.stringify(data));
+    renameSync(`${MODEL_PICKS_FILE}.tmp`, MODEL_PICKS_FILE);
+  } catch (e) {
+    console.error("[driver] failed to prune model-picks file:", e.message);
+  }
+}
+
 for (const [seedSessionId, seedModel] of Object.entries(loadPersistedModelPicks())) {
   preSeeds.set(seedSessionId, { ...(preSeeds.get(seedSessionId) || {}), model: seedModel });
 }
@@ -3772,6 +4280,9 @@ function getSessionState(sessionId, explicitCwd, explicitBackendId) {
       if (pre.model) s.model = pre.model;
       if (pre.mode) s.mode = pre.mode;
       if (pre.autoApprove) s.autoApprove = true;
+      // A forked session has history on disk before its first turn, so it
+      // must resume rather than create. See the preSeeds header.
+      if (pre.bootstrapped) s.bootstrapped = true;
       preSeeds.delete(sessionId);
     }
     sessions.set(sessionId, s);
@@ -3832,7 +4343,15 @@ function forgetSessionRelations(ids) {
   for (const id of ids) {
     if (sessionRelations[id]) { delete sessionRelations[id]; changed = true; }
     subAgents.delete(id);
+    // Both are keyed by session id and neither was being cleaned, which was
+    // survivable while sessions were created one at a time by hand. Forking
+    // makes them disposable and plural — a sampling run creates eight and
+    // throws away seven — so the leak stops being theoretical: an un-cleared
+    // pre-seed would also be re-applied to any future session that happened
+    // to be given the same id.
+    preSeeds.delete(id);
   }
+  forgetModelPicks(ids);
   if (changed) saveSessionRelations();
   // The autonomy gate holds no per-session state at all — one global counter
   // — so there is nothing here to forget for it. That absence is the point
@@ -4030,8 +4549,13 @@ function startTurnInner(sessionId, promptText, {
     // neither needs the gate open nor counts against it. Turns this message
     // then provokes ARE automatic and do count, so the cascade it starts
     // stays bounded exactly as before.
-  } else if (source === "peer" || source === "delegate") {
+  } else if (source === "peer" || source === "delegate" || source === "fork") {
     // SEND-SIDE METERING. Already paid for, at the send.
+    //
+    // "fork" is here for the same reason "delegate" is, and it is charged the
+    // same way: toolFork pays for every branch it is about to start, up
+    // front, before any of them exists. A fan of eight branches that charged
+    // on arrival here would be eight turns nobody had budgeted for.
     //
     // The budget used to be charged here and nowhere else, which made the
     // SENDER's initiative cost the RECIPIENT's budget: flood a session with
@@ -4921,6 +5445,14 @@ const server = createServer(async (req, res) => {
         // child that finished from one that died. Annotated for every row,
         // not just children, so the session list can carry the same truth.
         s_.turnHealth = describeTurnHealth(s_.sessionId);
+        // What KIND of child this is. The nesting itself is kind-blind on
+        // purpose (isTreeChild tests only for "native-task"), but the row has
+        // to say "branch" where it used to say "delegated session" — and the
+        // trunk's transcript needs forkPoint to mark where the split was.
+        const rel_ = sessionRelations[s_.sessionId];
+        s_.childKind = parentId ? (rel_?.childKind || null) : null;
+        s_.forkedFrom = rel_?.forkedFrom || null;
+        s_.forkPoint = rel_?.forkPoint || null;
       }
 
       const sessionHosts = loadSessionHosts();
@@ -5634,6 +6166,89 @@ const server = createServer(async (req, res) => {
       res.writeHead(receipt.ok ? 200 : 409, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ...receipt, describe: describeReceipt(receipt, body.backend) }));
     } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // The MODEL's fork path, mirroring /delegate: the opencode plugin has no
+  // in-process bridge to the driver, so its tool shim posts here instead.
+  // `from` is the caller's identity, supplied by the runtime rather than the
+  // model — the same rule every tool in that shim follows.
+  if (req.method === "POST" && path === "/fork") {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      res.writeHead(400);
+      res.end('{"error":"invalid json"}');
+      return;
+    }
+    const fromId = podSessionIdFor(body.from);
+    if (!fromId) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"from is required"}');
+      return;
+    }
+    try {
+      const receipt = await toolFork(fromId, {
+        source: body.source || null,
+        count: body.count,
+        prompt: body.prompt || null,
+        prompts: Array.isArray(body.prompts) ? body.prompts : null,
+        from: body.from_entry ?? null,
+        title: body.title || null,
+        model: body.model || null,
+        awaitResult: body.awaitResult === true,
+      });
+      res.writeHead(receipt.ok ? 200 : 409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ...receipt, describe: describeForkReceipt(receipt) }));
+    } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // The USER's fork path. Deliberately a separate route from /fork rather
+  // than a flag on it: the two differ in who is acting, and that decides
+  // whether the autonomy budget and the per-turn fan-out cap apply. Folding
+  // them together would mean trusting a body field to say "a human did this",
+  // which is exactly the kind of claim a tool surface must never accept.
+  //
+  // `sessionId` is the session being branched, not a caller — this route has
+  // no caller, which is the whole point.
+  if (req.method === "POST" && path === "/fork-session") {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      res.writeHead(400);
+      res.end('{"error":"invalid json"}');
+      return;
+    }
+    if (!body.sessionId) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"sessionId is required"}');
+      return;
+    }
+    try {
+      // Passed as the CALLER as well as the source: a user-driven fork has
+      // no originating session, and anything a branch reports back belongs
+      // to the trunk it came from.
+      const receipt = await toolFork(body.sessionId, {
+        source: null,
+        count: body.count,
+        prompt: body.prompt || null,
+        fromEntryId: body.fromEntryId || null,
+        title: body.title || null,
+        metered: false,
+      });
+      res.writeHead(receipt.ok ? 200 : 409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ...receipt, describe: describeForkReceipt(receipt) }));
+    } catch (e) {
+      console.error("[driver] /fork-session failed:", e.message);
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: e.message }));
     }

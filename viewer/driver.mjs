@@ -4179,15 +4179,57 @@ const preSeeds = new Map(); // sessionId -> { model?, mode?, autoApprove?, boots
 // LAST_BACKEND_FILE/SESSION_HOSTS_FILE below.
 const MODEL_PICKS_FILE = nodePath.join(PODPROMPT_STATE_DIR, "viewer-model-picks.json");
 
+// Drop entries that name no model.
+//
+// THE BUG THIS REPAIRS, and it was found on disk: seven sessions here had an
+// EMPTY STRING recorded as their pick. An empty pick is not "no preference"
+// in any useful sense — it destroys the real one, which sends the session
+// down the derive-it-from-the-transcript path, which is how a model the user
+// had explicitly chosen came back after a restart as "(unavailable)".
+//
+// Separated from the file read so the rule is testable without a filesystem.
+function cleanModelPicks(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [sessionId, model] of Object.entries(raw)) {
+    if (typeof model === "string" && model.trim()) out[sessionId] = model;
+  }
+  return out;
+}
+
 function loadPersistedModelPicks() {
+  let raw;
   try {
-    return JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
+    raw = JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
   } catch {
     return {}; // missing or corrupt — start fresh rather than fail startup over this
   }
+  const clean = cleanModelPicks(raw);
+  // Rewrite when anything was dropped, so a file corrupted by the old
+  // behaviour heals itself at the next start instead of being re-read and
+  // re-ignored forever.
+  const dropped = Object.keys(raw || {}).length - Object.keys(clean).length;
+  if (dropped > 0) {
+    try {
+      writeFileSync(`${MODEL_PICKS_FILE}.tmp`, JSON.stringify(clean));
+      renameSync(`${MODEL_PICKS_FILE}.tmp`, MODEL_PICKS_FILE);
+      console.log(`[driver] dropped ${dropped} empty model pick(s); those sessions`
+        + " will derive their model from their transcript again");
+    } catch (e) {
+      console.error("[driver] failed to prune empty model picks:", e.message);
+    }
+  }
+  return clean;
 }
 
 function persistModelPick(sessionId, model) {
+  // Refused rather than recorded. The caller is the one place a pick enters
+  // durable storage, so this is the last point at which an empty value can
+  // be stopped from outliving the process that produced it.
+  if (typeof model !== "string" || !model.trim()) {
+    console.error(`[driver] refusing to record an empty model pick for ${sessionId}`);
+    return;
+  }
   let data = {};
   try {
     data = JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
@@ -5756,6 +5798,16 @@ const server = createServer(async (req, res) => {
     if (typeof backend.setModel !== "function") {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end('{"error":"this backend has no model concept"}');
+      return;
+    }
+    // There is no "clear the model" operation, so a blank value is always a
+    // bug upstream — historically the picker's own disabled placeholder,
+    // whose value is the empty string. Refused here as well as in
+    // persistModelPick: either one alone still lets the other corrupt
+    // something, since this branch also writes state.model and preSeeds.
+    if (typeof body.model !== "string" || !body.model.trim()) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"a model is required"}');
       return;
     }
     if (state) {

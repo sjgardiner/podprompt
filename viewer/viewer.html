@@ -6309,12 +6309,22 @@ async function loadModels() {
 
 modelSelect.addEventListener('change', async () => {
   if (!driverBase) return;
+  // THE BUG THIS GUARD USED TO MISS. The disabled "⚠ … (unavailable)"
+  // placeholder has value="", and a change event CAN fire while it is the
+  // selected option even though a user cannot choose it. The guard was here,
+  // but it only covered the unblock on the next line — the POST below ran
+  // regardless, sending model:"" to the driver, which recorded it. That
+  // wiped the session's real pick permanently, and a wiped pick is what
+  // sends a session down the guess-from-the-transcript path that produced
+  // the "(unavailable)" message in the first place. Seven sessions were
+  // found corrupted this way on disk.
+  //
+  // So: nothing leaves this handler unless a real model is selected.
+  if (!modelSelect.value) return;
   // An explicit pick always overrides the derived value (see driver.mjs's
   // /models route), so it's confirmed by construction — unblock immediately
   // rather than waiting for the next loadModels() round-trip to notice.
-  // (The disabled "⚠ ... (unavailable)" placeholder option has value="", so
-  // this can only fire for a real, already-confirmed selection.)
-  if (modelSelect.value) setModelBlockReason(null);
+  setModelBlockReason(null);
   try {
     await fetch(`${driverBase}/set-model`, {
       method: 'POST',

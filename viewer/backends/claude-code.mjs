@@ -655,13 +655,64 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
   // talking to), fall back to the raw resolved id — listModels() then reports
   // it as not present in `available`, which is exactly what the frontend needs
   // to render its "model unavailable" state.
-  function aliasForResolvedModel(resolved) {
-    if (typeof resolved !== "string" || !resolved) return null;
-    const matches = knownModels.filter((m) => m.resolvedModel === resolved);
-    if (!matches.length) return resolved;
+  // THE BUG THESE EXIST FOR, found live on a real session. A transcript
+  // records the model it ran as `claude-opus-5`. The lineup the SDK reports
+  // calls the same thing `claude-opus-5[1m]`:
+  //
+  //   value="default"              resolvedModel="claude-opus-5[1m]"
+  //   value="opus[1m]"             resolvedModel="claude-opus-5[1m]"
+  //   value="claude-fable-5-1[1m]" resolvedModel="claude-fable-5-1"
+  //   value="sonnet"               resolvedModel="claude-sonnet-5"
+  //
+  // An `===` comparison therefore matched Sonnet, Haiku and Fable but never
+  // Opus, and the unmatched id was handed to the picker, which rendered
+  // "⚠ claude-opus-5 (unavailable)" directly above the same model listed as
+  // "Default (recommended)". Note the Fable row: the suffix sits on `value`
+  // there and on `resolvedModel` for Opus, so there is no side of the
+  // comparison that can be trusted to carry it.
+  function baseModelId(id) {
+    return typeof id === "string" ? id.replace(/\[[^\]]*\]$/, "") : id;
+  }
+
+  // Exact first, suffix-insensitive only as a fallback. The order matters:
+  // if the lineup ever offers a model both with and without a context
+  // window as separate entries, an exact match must win over a normalised
+  // one rather than being outvoted by it.
+  function matchingModelAliases(resolved) {
+    if (typeof resolved !== "string" || !resolved) return [];
+    const exact = knownModels.filter((m) => m.resolvedModel === resolved);
+    if (exact.length) return exact;
+    const want = baseModelId(resolved);
+    return knownModels.filter((m) => baseModelId(m.resolvedModel) === want);
+  }
+
+  // `default` wins ties, unchanged. It is sometimes the wrong guess when two
+  // aliases resolve to the same model, but it is stable and unambiguous,
+  // which beats a cleverer rule that is right more often and predictable
+  // never.
+  function preferredAlias(matches) {
     const preferred = matches.find((m) => m.value === "default");
     if (preferred) return preferred.value;
-    return matches[0].value;
+    return matches.length ? matches[0].value : null;
+  }
+
+  // FOR DISPLAY — the model label on a bubble. Falls back to the id itself,
+  // because a bubble labelled with a raw model id is more useful than one
+  // labelled with nothing, and nothing downstream treats it as a claim.
+  function aliasForResolvedModel(resolved) {
+    if (typeof resolved !== "string" || !resolved) return null;
+    return preferredAlias(matchingModelAliases(resolved)) || resolved;
+  }
+
+  // FOR THE PICKER — never the raw id. Whatever this returns becomes a
+  // statement about availability: viewer.html renders an unmatched value as
+  // "⚠ <it> (unavailable)" and blocks the textarea. Returning null says "we
+  // do not know", which leaves the picker usable; returning a string we
+  // could not identify says something false and confident about a model
+  // that may be sitting right there in the list.
+  function pickerAliasForResolvedModel(resolved) {
+    if (typeof resolved !== "string" || !resolved) return null;
+    return preferredAlias(matchingModelAliases(resolved));
   }
 
   async function derivedCurrentForSession(sessionId) {
@@ -2740,8 +2791,10 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
       // session's model isn't in the currently-known lineup", the signal for
       // its "model unavailable" state.
       const derivedResolved = sessionId ? await derivedCurrentForSession(sessionId) : null;
-      const derivedAlias = aliasForResolvedModel(derivedResolved);
-      const current = derivedAlias || null;
+      // The PICKER variant: an unidentifiable model must leave `current`
+      // null rather than become a confident "(unavailable)" verdict about a
+      // string this code could not place. See pickerAliasForResolvedModel.
+      const current = pickerAliasForResolvedModel(derivedResolved);
       const currentConfirmed = !!current && available.some((m) => m.id === current);
       return { available, current, currentConfirmed };
     },

@@ -26,7 +26,7 @@ old driver-pushed /reset broadcast, which only made sense when there was one
 shared "current" session for every tab to be reset onto. Seeding is
 non-blocking: a background worker prepends the transcript (deduped against
 whatever arrived live, see _seed_worker) and pushes the merge to already-open
-tabs as a "history-batch" event, so neither a turn_start nor a connect ever
+tabs as a "history-page" event, so neither a turn_start nor a connect ever
 waits on the fetch.
 
 It used to also tail the session's JSONL transcript directly and derive
@@ -399,6 +399,85 @@ class WSConn:
 
 ws_clients: list[WSConn] = []
 
+# ── History paging ──────────────────────────────────────────────────────────
+# A transcript is delivered newest-first, one page at a time, and the browser
+# asks for older pages as the user scrolls back.
+#
+# WHY, with numbers. The largest real session here is 6,875 rows / 7.5 MB
+# (claude-code with full history; its raw transcript is 76 MB on disk), and
+# the largest opencode one is 3,634 rows / 2.9 MB. Sending all of that on
+# subscribe means the browser builds every bubble before it can paint
+# anything, however fast the fetch was — and the fetch IS fast, 1.3s and 0.8s
+# respectively. Bounding the row count is the only fix that works on both
+# backends, because their transcripts are shaped completely differently:
+# opencode's is 83% reasoning text, claude-code's is mostly tool calls.
+#
+# This lives here rather than in either backend deliberately. Both hand the
+# driver one fully materialised, ordered array, so paging above that split
+# works for both at once and neither needs to know it is happening.
+HISTORY_PAGE_DEFAULT = 300
+HISTORY_PAGE_MAX = 2000
+
+
+def _page_limit(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return HISTORY_PAGE_DEFAULT
+    return max(1, min(n, HISTORY_PAGE_MAX))
+
+
+def history_page(log: list, rows: list, limit: int) -> dict:
+    """The newest `limit` of `rows`, plus what the client needs to ask for more.
+
+    `rows` is the slice being offered (the whole log on subscribe, everything
+    before a cursor when paging back); `log` is the session's full transcript,
+    which is what `hasMore` has to be judged against — a page is the end of
+    the road only if nothing in the LOG precedes it, not if nothing in the
+    slice does.
+
+    THE CURSOR IS AN ENTRY ID, not an offset. The log grows at the tail from
+    live messages and at the head when a background seed merges history, so
+    any numeric offset is unstable at both ends; an id the client is holding
+    is the one thing both sides can agree on.
+    """
+    page = rows[-limit:] if limit and len(rows) > limit else list(rows)
+    oldest = page[0].get("id") if page else None
+    before = 0
+    if oldest is not None:
+        for i, e in enumerate(log):
+            if e.get("id") == oldest:
+                before = i
+                break
+    return {"entries": page, "hasMore": before > 0, "oldestId": oldest}
+
+
+def ws_send_history_page(conn: WSConn, session_id: str, rows: list, limit: int):
+    s = _get_session(session_id)
+    with sessions_lock:
+        log = list(s["log"])
+    conn.send_event("session", "history-page",
+                    json.dumps(history_page(log, rows, limit)), session_id)
+
+
+def ws_broadcast_history_page(session_id: str, rows: list, limit: int):
+    """A freshly seeded transcript, to everyone already watching.
+
+    Paged like any other delivery: a background seed completing is exactly
+    the case where a 6,875-row session would otherwise arrive in one piece
+    and undo the bound.
+    """
+    s = _get_session(session_id)
+    with sessions_lock:
+        log = list(s["log"])
+        targets = [c for c in ws_clients if session_id in c.subs]
+    payload = json.dumps(history_page(log, rows, limit))
+    dead = []
+    for c in targets:
+        if not c.send_event("session", "history-page", payload, session_id):
+            dead.append(c)
+    _ws_drop(dead)
+
 
 def _ws_drop(dead: list[WSConn]):
     if not dead:
@@ -551,7 +630,7 @@ def _fetch_session_history(session_id: str, backend: str | None = None) -> list:
 
 def _ensure_seeded(session_id: str, backend: str | None = None):
     # Non-blocking by design: seeding runs in a daemon worker thread and the
-    # result is pushed to already-connected tabs as a "history-batch" event
+    # result is pushed to already-connected tabs as a "history-page" event
     # when it lands. The old implementation fetched synchronously here (up to
     # ~46s across _fetch_session_history's retries) whenever a turn_start
     # arrived before any tab had connected — which held up the driver's
@@ -654,7 +733,10 @@ def _seed_worker(session_id: str, backend: str | None):
             s["seeded"] = True
 
     if new_entries:
-        broadcast_to(session_id, "history-batch", json.dumps(new_entries))
+        # Paged like every other delivery. A background seed completing is
+        # precisely the case where a 6,875-row transcript would otherwise
+        # arrive in one piece and undo the bound.
+        ws_broadcast_history_page(session_id, new_entries, HISTORY_PAGE_DEFAULT)
 
     with sessions_lock:
         sealed = s["seeded"]
@@ -891,55 +973,67 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "subscribe" and session_id:
             with sessions_lock:
                 conn.subs.add(session_id)
-            self._ws_seed(conn, session_id, cmd.get("backend"))
+            self._ws_seed(conn, session_id, cmd.get("backend"), _page_limit(cmd.get("limit")))
         elif kind == "unsubscribe" and session_id:
             with sessions_lock:
                 conn.subs.discard(session_id)
+        elif kind == "history-before" and session_id:
+            # Scrolling back. Only a tab actually watching this session may
+            # page it — the subscription is the authorisation, same as for
+            # live delivery.
+            with sessions_lock:
+                subscribed = session_id in conn.subs
+            if not subscribed:
+                return
+            s = _get_session(session_id)
+            with sessions_lock:
+                log = list(s["log"])
+            before_id = cmd.get("beforeId")
+            # An unknown cursor means the client is holding an id this log no
+            # longer has (it was evicted and re-seeded under them, or the id
+            # was never ours). Offering the oldest page is the recoverable
+            # answer; refusing would strand the scroll with no way back.
+            cut = len(log)
+            for i, e in enumerate(log):
+                if e.get("id") == before_id:
+                    cut = i
+                    break
+            ws_send_history_page(conn, session_id, log[:cut], _page_limit(cmd.get("limit")))
 
-    def _ws_seed(self, conn: "WSConn", session_id: str, backend: str | None):
+    def _ws_seed(self, conn: "WSConn", session_id: str, backend: str | None, limit: int):
         """Replay a session's state to one subscriber.
 
-        Everything a tab needs to render the session as it stands right now:
-        the transcript so far, any still-current gauge readings, and the
-        late-history drain below. Sent on every subscribe, which means a
-        reconnect and a first connect are the same code path — there is no
-        "resume from where you were", and deliberately so, because a
-        resumption protocol is a second way to be wrong about what a tab has
-        already seen.
+        The newest page of the transcript, plus any still-current gauge
+        readings. Sent on every subscribe, which means a reconnect and a
+        first connect are the same code path — there is no "resume from
+        where you were", and deliberately so, because a resumption protocol
+        is a second way to be wrong about what a tab has already seen.
+
+        No seed-drain here, unlike the transport this replaced. That existed
+        because a tab joined the broadcast list AFTER its history snapshot
+        was read, leaving a window where a background merge reached neither.
+        The subscription is now registered BEFORE this runs (see
+        _ws_command), so a merge landing mid-seed reaches this connection as
+        an ordinary broadcast; at worst it arrives twice, and the client
+        upserts by id.
         """
         _ensure_seeded(session_id, backend)
         s = _get_session(session_id)
         with sessions_lock:
             log_snapshot = list(s["log"])
             status_snapshot = list(s["last_status"].values())
-        if log_snapshot:
-            # One frame for the whole transcript rather than one per entry:
-            # a long session is a single large frame instead of several
-            # hundred small ones, and the client front-inserts the batch in
-            # one pass.
-            conn.send_event("session", "history-batch", json.dumps(log_snapshot), session_id)
+        # Sent even when empty: it tells a tab on a brand-new session that
+        # there is nothing to page back to, rather than leaving it waiting.
+        ws_send_history_page(conn, session_id, log_snapshot, limit)
         for status_payload in status_snapshot:
             conn.send_event("session", "status", json.dumps(status_payload), session_id)
-        # Seed-drain, for the window where a background _seed_worker merged
-        # history between the snapshot above and this subscription landing.
-        # Not redundant with the snapshot above: the worker may have merged
-        # history in the window between reading it and this subscription
-        # being registered, and that broadcast went only to tabs already
-        # subscribed.
-        with sessions_lock:
-            snapshot_ids = {e.get("id") for e in log_snapshot}
-            late_history = [e for e in s["log"]
-                            if e.get("id") in s["history_ids"] and e.get("id") not in snapshot_ids]
-        if late_history:
-            conn.send_event("session", "history-batch", json.dumps(late_history), session_id)
         # The ack the client gates its own setup on. It means "this
         # subscription is live and whatever history was ALREADY HERE has
         # been sent" — not "all history has arrived". A cold session's
         # transcript is still being fetched by a background _seed_worker at
-        # this point and lands moments later as its own history-batch
-        # broadcast moments later. Verified against a
-        # real 365-row session: a warm session replays before this ack, a
-        # cold one after it.
+        # this point and lands moments later as its own history page.
+        # Verified against a real 365-row session: a warm session replays
+        # before this ack, a cold one after it.
         conn.send_event("session", "subscribed", json.dumps({"session": session_id}), session_id)
 
     def do_GET(self):
@@ -1098,7 +1192,7 @@ class Handler(BaseHTTPRequestHandler):
                 # every message of the turn behind it; now it just arms the
                 # background worker and the turn's broadcasts start
                 # immediately, with history filling in above once it lands
-                # (delivered to open tabs as "history-batch"). `backend` is
+                # (delivered to open tabs as "history-page"). `backend` is
                 # required (not optional) precisely because this is the FIRST
                 # time this session may ever be seen by this process — there's
                 # no prior subscription to have already resolved it from.

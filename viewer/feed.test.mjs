@@ -52,12 +52,23 @@ function makeHarness() {
     get scrollHeight() { stats.layoutReads++; return 5000; },
     get clientHeight() { stats.layoutReads++; return 800; },
     get firstChild() { return stats.children[0] || null; },
+    get children() { return stats.children; },
+    // Faithful to the real DOM: inserting a node that is already in the
+    // tree MOVES it. A stub that merely adds would show the chrome bars
+    // duplicating on every settle and blame the code for it.
     insertBefore(node, ref) {
+      const had = stats.children.indexOf(node);
+      if (had >= 0) stats.children.splice(had, 1);
       const at = ref ? stats.children.indexOf(ref) : stats.children.length;
       stats.children.splice(at < 0 ? stats.children.length : at, 0, node);
       return node;
     },
-    appendChild(node) { stats.children.push(node); return node; },
+    appendChild(node) {
+      const had = stats.children.indexOf(node);
+      if (had >= 0) stats.children.splice(had, 1);
+      stats.children.push(node);
+      return node;
+    },
   };
   // The jump bar is itself a feed item (settleFeedChrome re-asserts it at
   // the top), so it shows up in children and is filtered out of the
@@ -72,12 +83,15 @@ function makeHarness() {
     bodyOf(html, "insertFeedItem"),
     bodyOf(html, "refreshJumpLatest"),
   ].join("\n");
+  // The top-of-history marker is a feed item too, and settleFeedChrome
+  // places it directly after the jump bar.
+  const historyTop = { id: "__top", classList: { toggle() {} } };
   const api = new Function(
-    "feed", "jumpLatest", "JUMP_LATEST_MIN_SCREENS",
+    "feed", "jumpLatest", "historyTop", "JUMP_LATEST_MIN_SCREENS",
     `let feedBatchDepth = 0;\n${src}\nreturn { withFeedBatch, insertFeedItem, settleFeedChrome };`,
-  )(feed, jumpLatest, 1.2);
-  stats.ids = () => stats.children.filter((c) => c.id !== "__jump").map((c) => c.id);
-  stats.count = () => stats.children.filter((c) => c.id !== "__jump").length;
+  )(feed, jumpLatest, historyTop, 1.2);
+  stats.ids = () => stats.children.filter((c) => (c.id !== "__jump" && c.id !== "__top")).map((c) => c.id);
+  stats.count = () => stats.children.filter((c) => (c.id !== "__jump" && c.id !== "__top")).length;
   return { api, stats };
 }
 
@@ -133,8 +147,31 @@ function makeHarness() {
   api.insertFeedItem({ id: "first" }, false);
   api.insertFeedItem({ id: "second" }, false);
   check("appends still append", stats.ids().join(",") === "first,second", stats.ids());
-  check("the jump bar is re-asserted at the top of the feed",
-    stats.children[0].id === "__jump", stats.children.map((c) => c.id));
+  // The two boundary markers are the ends of the transcript and must not
+  // swap: jump-to-latest first, then the top-of-history marker.
+  check("the feed chrome is re-asserted in order",
+    stats.children.slice(0, 2).map((c) => c.id).join(",") === "__jump,__top",
+    stats.children.map((c) => c.id));
+}
+
+// ── Settling is idempotent ───────────────────────────────────────────────
+// Caught by this harness rather than by reading the code: re-asserting each
+// chrome bar independently puts whichever is fixed SECOND on top, so the
+// pair swap places on every settle. With one settle per batch that is an
+// invisible flicker; the fix is to check the arrangement as a whole.
+{
+  const { api, stats } = makeHarness();
+  api.withFeedBatch(() => {
+    for (let i = 0; i < 5; i++) api.insertFeedItem({ id: `m${i}` }, true);
+  });
+  const after = stats.children.map((c) => c.id).join(",");
+  for (let i = 0; i < 5; i++) api.settleFeedChrome();
+  check("settling repeatedly changes nothing",
+    stats.children.map((c) => c.id).join(",") === after,
+    { before: after, after: stats.children.map((c) => c.id).join(",") });
+  check("and the two markers stay in order",
+    stats.children.slice(0, 2).map((c) => c.id).join(",") === "__jump,__top",
+    stats.children.map((c) => c.id));
 }
 
 // ── Reentrancy ───────────────────────────────────────────────────────────
@@ -168,10 +205,12 @@ function makeHarness() {
 
 // ── The caller that matters ──────────────────────────────────────────────
 {
-  const handlers = html.slice(html.indexOf("streamBus.addEventListener('history-batch'"));
+  const body = bodyOf(html, "applyHistoryPage");
   check("the history replay runs inside a batch",
-    /withFeedBatch\(\(\) => \{[\s\S]{0,200}applyHistoryEntry/.test(handlers.slice(0, 400)),
-    handlers.slice(0, 200));
+    /withFeedBatch\(\(\) => \{[\s\S]{0,300}applyHistoryEntry/.test(body), body.slice(0, 200));
+  const handler = html.slice(html.indexOf("streamBus.addEventListener('history-page'"), 
+                             html.indexOf("streamBus.addEventListener('history-page'") + 1400);
+  check("every page goes through it", /applyHistoryPage\(entries\)/.test(handler));
 }
 
 if (failures.length) {

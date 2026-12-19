@@ -194,6 +194,61 @@ def main():
     env = json.loads(meta.q.get_nowait()[1])
     check("a meta frame carries no session", env["session"] is None)
 
+    # ── History paging ──────────────────────────────────────────────────
+    # A transcript is delivered newest-page-first and walked backwards. The
+    # whole feature is the cursor arithmetic, and an off-by-one here either
+    # drops a message silently or repeats one forever.
+    log = [{"id": f"m{i}"} for i in range(10)]
+
+    first = S.history_page(log, log, 3)
+    check("the first page is the NEWEST rows",
+          [e["id"] for e in first["entries"]] == ["m7", "m8", "m9"], first["entries"])
+    check("it reports more to come", first["hasMore"] is True)
+    check("and names its oldest row as the cursor", first["oldestId"] == "m7")
+
+    # Walk the whole transcript back, exactly as the browser does, and assert
+    # it is covered once with no gaps and no repeats.
+    seen, cursor, pages = [], first, 0
+    while True:
+        seen = [e["id"] for e in cursor["entries"]] + seen
+        pages += 1
+        if not cursor["hasMore"]:
+            break
+        cut = next(i for i, e in enumerate(log) if e["id"] == cursor["oldestId"])
+        cursor = S.history_page(log, log[:cut], 3)
+        if pages > 20:
+            break
+    check("paging back covers the transcript exactly once",
+          seen == [e["id"] for e in log], seen)
+    check("and takes the expected number of pages", pages == 4, pages)
+
+    # The end of the road has to be reported, or the client keeps asking.
+    last = S.history_page(log, log[:1], 3)
+    check("the final page says there is no more", last["hasMore"] is False)
+    check("a page larger than the log is the whole log",
+          len(S.history_page(log, log, 100)["entries"]) == 10)
+    check("the whole log in one page reports no more",
+          S.history_page(log, log, 100)["hasMore"] is False)
+
+    empty = S.history_page([], [], 3)
+    check("an empty session pages to nothing",
+          empty["entries"] == [] and empty["hasMore"] is False and empty["oldestId"] is None)
+
+    # hasMore is judged against the LOG, not the slice. Judging it against
+    # the slice would report "no more" the moment a page happened to exhaust
+    # whatever subset was being offered — which is every page of a seed.
+    tail_only = S.history_page(log, log[7:], 3)
+    check("a page offered a slice still sees the log behind it",
+          tail_only["hasMore"] is True, tail_only)
+
+    check("an absent limit falls back to the default",
+          S._page_limit(None) == S.HISTORY_PAGE_DEFAULT)
+    check("a limit is floored at one", S._page_limit(0) == 1)
+    check("a limit is capped", S._page_limit(10 ** 9) == S.HISTORY_PAGE_MAX)
+    check("a numeric string is accepted", S._page_limit("50") == 50)
+    check("nonsense falls back to the default",
+          S._page_limit("banana") == S.HISTORY_PAGE_DEFAULT)
+
     # ── Backpressure ────────────────────────────────────────────────────
     # A tab that stops reading must cost this process a bounded amount of
     # memory and then be dropped, not grow without limit.

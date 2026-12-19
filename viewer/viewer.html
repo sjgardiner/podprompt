@@ -436,6 +436,21 @@
   }
   #jump-latest.show:hover { color: var(--accent); border-color: var(--accent); }
 
+  /* Mirrors #jump-latest, at the other end of the transcript: same dashed,
+     muted treatment so the two read as a matching pair of boundaries rather
+     than as two unrelated controls. */
+  #history-top { display: none; }
+  #history-top.show {
+    display: block;
+    margin: 0 auto 12px; max-width: var(--content-width, 860px);
+    padding: 7px 12px; text-align: center; cursor: pointer;
+    border: 1px dashed var(--border); border-radius: 6px;
+    background: var(--surface); color: var(--muted); font-size: 13px;
+  }
+  #history-top.show:hover { color: var(--accent); border-color: var(--accent); }
+  #history-top.loading { cursor: default; opacity: .7; }
+  #history-top.loading:hover { color: var(--muted); border-color: var(--border); }
+
   /* Sits ABOVE the input bar rather than inside it. A button that appears
      and vanishes inside the bar moves Send at exactly the moment you are
      reaching for it — and this strip needs room to say WHICH failure
@@ -2017,6 +2032,12 @@
          wanted. The existing new-message affordance covers "something
          arrived"; this covers "nothing new, but I am a long way up". -->
     <div id="jump-latest" role="button" tabindex="0">↓ Jump to latest message</div>
+    <!-- The top of the loaded transcript. A transcript arrives newest-page
+         first, so this marks the boundary of what has been loaded and
+         pulls the next page in when it scrolls into view. Clickable too,
+         because an observer that fires on an element already in view is a
+         subtlety nobody should have to trust while waiting for content. -->
+    <div id="history-top" role="button" tabindex="0"></div>
     <div id="empty">
       <div class="icon">⌨</div>
       <p>Waiting for messages…</p>
@@ -2495,7 +2516,7 @@ function renderPlanUsage() {
   planUsageWrap.classList.add('show');
 }
 
-// Feed placement helper: a late-seeded history batch (see the 'history-batch'
+// Feed placement helper: a late-seeded history page (see the 'history-page'
 // SSE handler) is OLDER than everything already in the feed, so its bubbles go
 // at the TOP via insertTop; everything else appends.
 // Bulk insertion. Everything inside runs with the per-insert feed chrome
@@ -2527,11 +2548,23 @@ function withFeedBatch(fn) {
 // idempotent and neither depends on how many items arrived, which is exactly
 // why doing them once per batch is not an approximation.
 function settleFeedChrome() {
-  // The jump bar is a feed item, not an overlay, so a front-inserting
-  // history batch would otherwise shove it into the middle of the
-  // transcript. Re-assert it rather than special-casing the insert, which
-  // would mean reasoning about the batch's own ordering.
-  if (jumpLatest && feed.firstChild !== jumpLatest) feed.insertBefore(jumpLatest, feed.firstChild);
+  // Both bars are feed ITEMS, not overlays, so a front-inserting history
+  // page would otherwise shove them into the middle of the transcript.
+  // Re-asserting their position is simpler than special-casing every insert,
+  // which would mean reasoning about each batch's own ordering.
+  //
+  // Order matters and is asserted rather than assumed: jump-to-latest first,
+  // then the top-of-history marker, then the oldest loaded message. They are
+  // the two ends of the transcript and they must not swap.
+  //
+  // Checked as a whole before touching anything, so the common case (already
+  // correct) does no DOM work at all. Re-asserting each one independently is
+  // the obvious version and is NOT idempotent — whichever is fixed second
+  // ends up on top, so the pair oscillates on every settle.
+  const chrome = [jumpLatest, historyTop].filter(Boolean);
+  if (!chrome.every((node, i) => feed.children[i] === node)) {
+    for (let i = chrome.length - 1; i >= 0; i--) feed.insertBefore(chrome[i], feed.firstChild);
+  }
   refreshJumpLatest();
 }
 
@@ -2543,13 +2576,13 @@ function insertFeedItem(wrap, insertTop) {
   if (!feedBatchDepth) settleFeedChrome();
 }
 
-// Shared body behind both history replay paths: the per-entry 'history' events
-// sent on connect (insertTop=false, i.e. appended in final order) and the
-// 'history-batch' event from server.py's background seed worker
-// (insertTop=true — new ids slot above everything already rendered). Both get
-// the same ts/model/rawText/render treatment; getOrCreate upserts by id, so a
-// batch entry that this tab already rendered (exact-triple duplicate) is a
-// no-op, and a double-delivered batch (a reconnect race) is harmless.
+// Shared body behind every history replay: the page sent on subscribe, the
+// one a background seed pushes when it finishes, and each page pulled in by
+// scrolling back. All of them front-insert, because history is older than
+// whatever is already rendered. getOrCreate upserts by id, so an entry this
+// tab already has is a no-op — which is what makes a page delivered twice
+// (a reconnect, or a seed landing mid-subscribe) harmless rather than
+// something the protocol has to prevent.
 // A turn that began with no user input is the single most confusing thing
 // peer messaging introduces: you watch a session finish, and seconds later it
 // starts talking again. So the bubble that caused it must never look like
@@ -2678,7 +2711,11 @@ function applyOrigin(m, origin) {
   }
 }
 
-function applyHistoryEntry(entry, insertTop) {
+// Always front-inserted: history is, by definition, older than whatever is
+// already on screen. The one-entry-at-a-time append path this used to also
+// serve went away with the event that fed it.
+function applyHistoryEntry(entry) {
+  const insertTop = true;
   if (!entry || entry.type !== 'message') return;
   const m = getOrCreate(entry.id, entry.role, insertTop);
   m.ts = entry.ts;
@@ -3396,7 +3433,7 @@ function bindStreamHandlers() {
       if (role === 'permission') {
         pokeSessionsListIfOpen();
         // Live asks only. This listener never sees replayed history (that
-        // arrives as 'history'/'history-batch'), and the resolution
+        // arrives as 'history-page'), and the resolution
         // rebroadcast carries resolved:true — without that check, answering
         // a prompt would itself announce "waiting on your approval".
         try {
@@ -3429,11 +3466,6 @@ function bindStreamHandlers() {
   });
 
   // History replay on reconnect
-  streamBus.addEventListener('history', e => {
-    const entry = JSON.parse(e.data);
-    applyHistoryEntry(entry, false);
-  });
-
   // Late-seeded history: a background server-side merge (see server.py's
   // _seed_worker) landed after this tab connected, so it arrives as a single
   // batch rather than as part of the connect replay. A session gets at most
@@ -3443,11 +3475,35 @@ function bindStreamHandlers() {
   // batch is iterated NEWEST-first because each front-insert lands its entry
   // above everything before it — walking oldest-first would end up reversing
   // the batch, leaving the newest past message at the very top.
-  streamBus.addEventListener('history-batch', e => {
-    const batch = JSON.parse(e.data);
-    withFeedBatch(() => {
-      for (let i = batch.length - 1; i >= 0; i--) applyHistoryEntry(batch[i], true);
-    });
+  // A page of transcript, newest page first. Sent on subscribe, again when a
+  // background seed finishes, and once per scroll-back request.
+  streamBus.addEventListener('history-page', e => {
+    const page = JSON.parse(e.data) || {};
+    const entries = Array.isArray(page.entries) ? page.entries : [];
+    // "Was this feed empty" decides between two incompatible scroll
+    // behaviours below, and it has to be read BEFORE anything is inserted.
+    const wasEmpty = feedOrder.length === 0;
+    const heightBefore = wasEmpty ? 0 : feed.scrollHeight;
+
+    applyHistoryPage(entries);
+
+    historyHasMore = !!page.hasMore;
+    if (page.oldestId) historyOldestId = page.oldestId;
+    historyPageInFlight = false;
+    updateHistoryTop();
+
+    if (wasEmpty) {
+      // The first page of a session. Transcripts are read from the end, so
+      // land at the newest message — the same place the feed used to end up
+      // when history arrived one appended entry at a time.
+      scrollBottom();
+    } else {
+      // Scroll anchoring. Prepending moves everything down by exactly the
+      // height that was added, so the line being read would otherwise jump
+      // off-screen — which is the single thing that makes infinite scroll
+      // feel broken. One forced layout, deliberately, and only here.
+      feed.scrollTop += feed.scrollHeight - heightBefore;
+    }
   });
 
   // Ephemeral turn-in-flight signal from driver.mjs (not part of message_log
@@ -3707,7 +3763,7 @@ function connectWs() {
       // SUBSCRIPTION is live, not merely that a socket exists — so on a
       // session switch it cannot fire for the session being left. A cold
       // session's transcript is still being fetched server-side at this
-      // point and arrives moments later as its own history-batch.
+      // point and arrives moments later as its own history page.
       setStatus('live', 'live');
       resyncTurnStatus();
       loadModes();
@@ -4085,6 +4141,72 @@ if (jumpLatest) {
   // Content can change height without an insert (a streaming bubble growing,
   // thinking blocks expanding, the window resizing).
   window.addEventListener('resize', refreshJumpLatest);
+}
+
+// ── History paging ────────────────────────────────────────────────────────
+// A transcript arrives newest-page-first and older pages are pulled in as
+// the user scrolls back. The alternative — everything on subscribe — means
+// the browser builds every bubble before it can paint anything: measured at
+// 6,875 rows for the largest session here, which no amount of transport
+// speed helps with (that fetch takes 1.3s and was never the problem).
+//
+// The cursor is the id of the OLDEST row this tab is holding. Not an offset:
+// the server's log grows at the tail from live messages and at the head when
+// a background seed merges history, so any index is unstable at both ends.
+const historyTop = document.getElementById('history-top');
+let historyHasMore = false;
+let historyOldestId = null;
+let historyPageInFlight = false;
+
+function resetHistoryPaging() {
+  historyHasMore = false;
+  historyOldestId = null;
+  historyPageInFlight = false;
+  updateHistoryTop();
+}
+
+function updateHistoryTop() {
+  if (!historyTop) return;
+  historyTop.classList.toggle('show', historyHasMore);
+  historyTop.classList.toggle('loading', historyPageInFlight);
+  historyTop.textContent = historyPageInFlight
+    ? 'Loading earlier messages…'
+    : '↑ Load earlier messages';
+}
+
+function requestOlderHistory() {
+  if (!historyHasMore || historyPageInFlight) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  historyPageInFlight = true;
+  updateHistoryTop();
+  ws.send(JSON.stringify({
+    t: 'history-before', session: currentSessionId, beforeId: historyOldestId,
+  }));
+}
+
+// Applying a page is its own function so the scroll handling above stays
+// readable, and so there is one place to change how the work is scheduled.
+function applyHistoryPage(entries) {
+  withFeedBatch(() => {
+    // Newest-first, each front-inserted, which lands them in chronological
+    // order — see the history-page handler and feed.test.mjs.
+    for (let i = entries.length - 1; i >= 0; i--) applyHistoryEntry(entries[i]);
+  });
+}
+
+if (historyTop) {
+  historyTop.addEventListener('click', requestOlderHistory);
+  historyTop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); requestOlderHistory(); }
+  });
+  // Scrolling back far enough to see the marker IS the request. The click
+  // handler stays as the explicit fallback for the case the observer cannot
+  // cover: an element that is already on screen when the page lands.
+  if (typeof IntersectionObserver === 'function') {
+    new IntersectionObserver((hits) => {
+      if (hits.some((h) => h.isIntersecting)) requestOlderHistory();
+    }, { root: feed, rootMargin: '400px 0px 0px 0px' }).observe(historyTop);
+  }
 }
 
 // ── Full history (Claude Code only) ─────────────────────────────────────
@@ -6420,6 +6542,10 @@ function clearFeed() {
   feedOrder.length = 0;
   feed.innerHTML = '';
   feed.appendChild(empty);
+  // The cursor belongs to the transcript that was just thrown away. Leaving
+  // it set would make the next session's first scroll-back ask for a page
+  // before an id that is not in its log at all.
+  resetHistoryPaging();
 }
 
 function formatSessionWhen(lastModified) {

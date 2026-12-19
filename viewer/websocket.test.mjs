@@ -85,14 +85,14 @@ function bodyOf(text, name) {
     /if \(streamHandlersBound\) return;/.test(body));
   check("the guard is set before any listener is attached",
     body.indexOf("streamHandlersBound = true") < body.indexOf("streamBus.addEventListener"));
-  for (const type of ["message", "history", "history-batch", "status"]) {
+  for (const type of ["message", "history-page", "status"]) {
     check(`the ${type} handler is on the bus`,
       body.includes(`streamBus.addEventListener('${type}'`));
   }
   // Nothing may attach to a socket directly: a handler bound to one would
   // stop firing the first time that socket was replaced.
   check("no handler is attached to a connection",
-    !/\b(es|ws)\.addEventListener\('(message|history|history-batch|status)'/.test(body));
+    !/\bws\.addEventListener\('(message|history-page|status)'/.test(body));
 }
 
 // ── Connect and reconnect ───────────────────────────────────────────────

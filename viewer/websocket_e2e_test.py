@@ -203,8 +203,13 @@ def main():
 
         # ── Subscribe, and the ack that gates the client's own setup ────
         tab.send({"t": "subscribe", "session": "sess-A"})
-        got = tab.recv(1)
+        # Two frames now: the first history page (empty for a fresh
+        # session, but sent anyway so the tab knows there is nothing to
+        # page back to) and then the ack.
+        got = tab.recv(2)
         check("subscribing is acknowledged", any(f["event"] == "subscribed" for f in got), got)
+        check("and is preceded by a history page",
+              any(f["event"] == "history-page" for f in got), got)
 
         # ── Fan-out and isolation ───────────────────────────────────────
         other = WSClient(viewer_port, S.ws_parse)
@@ -226,7 +231,9 @@ def main():
 
         # ── Meta is global ──────────────────────────────────────────────
         post("/status", {"sessionId": "sess-A", "type": "turn_start"})
-        metas = [f for f in other.recv(1) if f["ch"] == "meta"]
+        # Generous: this connection still has its own subscribe frames
+        # queued ahead of the meta ping.
+        metas = [f for f in other.recv(4, 4.0) if f["ch"] == "meta"]
         check("meta reaches a tab subscribed to nothing relevant", bool(metas), metas)
 
         # ── Unsubscribe ─────────────────────────────────────────────────
@@ -243,12 +250,61 @@ def main():
         # "the next frame" would be asserting on queue depth rather than on
         # the behaviour under test.
         got = tab.recv(6, 4.0)
-        batches = [f for f in got if f["event"] == "history-batch"]
-        check("re-subscribing replays the transcript", bool(batches),
+        pages = [f for f in got if f["event"] == "history-page"]
+        check("re-subscribing replays the transcript", bool(pages),
               [f["event"] for f in got])
-        if batches:
-            ids = [e["id"] for e in json.loads(batches[0]["data"])]
+        if pages:
+            ids = [e["id"] for e in json.loads(pages[0]["data"])["entries"]]
             check("the replay holds both messages, in order", ids == ["m-1", "m-2"], ids)
+
+        # ── History paging, over a real socket ──────────────────────────
+        # The unit tests pin the cursor arithmetic; this pins that a browser
+        # can actually walk a transcript backwards through the protocol.
+        for i in range(12):
+            post("/message", {"sessionId": "sess-page", "role": "assistant",
+                              "text": f"row {i}", "id": f"p{i}"})
+        pager = WSClient(viewer_port, S.ws_parse)
+        pager.send({"t": "subscribe", "session": "sess-page", "limit": 5})
+        pages = [f for f in pager.recv(2, 6.0) if f["event"] == "history-page"]
+        check("subscribing with a limit returns one page", len(pages) == 1, pages)
+
+        first = json.loads(pages[0]["data"])
+        ids = [e["id"] for e in first["entries"]]
+        check("the first page is the NEWEST rows", ids == ["p7", "p8", "p9", "p10", "p11"], ids)
+        check("it reports more to come", first["hasMore"] is True)
+
+        # Walk back to the beginning and assert full, non-overlapping cover.
+        seen, cursor, rounds = list(ids), first, 0
+        while cursor["hasMore"] and rounds < 10:
+            rounds += 1
+            pager.send({"t": "history-before", "session": "sess-page",
+                        "beforeId": cursor["oldestId"], "limit": 5})
+            got = [f for f in pager.recv(1, 6.0) if f["event"] == "history-page"]
+            if not got:
+                check("a history-before request is answered", False, rounds)
+                break
+            cursor = json.loads(got[0]["data"])
+            seen = [e["id"] for e in cursor["entries"]] + seen
+        check("paging back reaches the start", cursor["hasMore"] is False, cursor.get("hasMore"))
+        check("and covers every row exactly once",
+              seen == [f"p{i}" for i in range(12)], seen)
+
+        # An id this log has never held must not strand the scroll.
+        pager.send({"t": "history-before", "session": "sess-page",
+                    "beforeId": "not-a-real-id", "limit": 5})
+        got = [f for f in pager.recv(1, 6.0) if f["event"] == "history-page"]
+        check("an unknown cursor is answered with the oldest page",
+              bool(got) and [e["id"] for e in json.loads(got[0]["data"])["entries"]]
+              == ["p7", "p8", "p9", "p10", "p11"],
+              got and json.loads(got[0]["data"])["entries"])
+
+        # Paging is scoped by subscription, exactly as live delivery is.
+        stranger = WSClient(viewer_port, S.ws_parse)
+        stranger.send({"t": "history-before", "session": "sess-page", "beforeId": "p5"})
+        check("an unsubscribed tab cannot page a session",
+              stranger.quiet_for(0.8, b"history-page"))
+        stranger.close()
+        pager.close()
 
         # ── Liveness ────────────────────────────────────────────────────
         tab.raw(bytes([0x89, 0x80]) + os.urandom(4))       # masked empty ping

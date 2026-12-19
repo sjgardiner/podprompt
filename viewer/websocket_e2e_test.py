@@ -187,6 +187,20 @@ def main():
         except urllib.error.HTTPError as e:
             check("a non-upgrade GET to /ws is rejected", e.code == 400, e.code)
 
+        # ── The socket is the only live channel ─────────────────────────
+        # Asserted against a RUNNING server rather than against the source,
+        # because "the handler was deleted" and "the route is gone" are
+        # different claims and only the second one matters.
+        for gone in ("/events?session=x", "/events-meta"):
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{viewer_port}{gone}",
+                    headers={"Origin": f"http://localhost:{viewer_port}",
+                             "Host": f"localhost:{viewer_port}"}), timeout=5)
+                check(f"{gone} is gone", False, "still served")
+            except urllib.error.HTTPError as e:
+                check(f"{gone} is gone", e.code == 404, e.code)
+
         # ── Subscribe, and the ack that gates the client's own setup ────
         tab.send({"t": "subscribe", "session": "sess-A"})
         got = tab.recv(1)
@@ -204,7 +218,7 @@ def main():
         check("a broadcast reaches its subscriber", bool(msgs), got)
         if msgs:
             check("the envelope names the session", msgs[0]["session"] == "sess-A")
-            check("the payload is the JSON string SSE would have sent",
+            check("the payload arrives as an unparsed JSON string",
                   json.loads(msgs[0]["data"])["text"] == "hello")
         # The failure that would matter most: one session's transcript
         # reaching a tab that is watching a different one.

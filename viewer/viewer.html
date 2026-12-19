@@ -1957,26 +1957,6 @@
           </div>
         </div>
 
-        <div class="settings-group">
-          <div class="settings-group-title">Connection</div>
-          <!-- Exposed because it is the one setting here that can make the
-               app fail to load at all, so being able to change it without
-               editing localStorage matters more than it looks. The reason
-               WebSocket is the default is a hard browser limit rather than a
-               preference: on SSE each tab holds two of the six connections a
-               browser allows per origin, so three tabs starved everything
-               else, including ordinary fetches. -->
-          <div class="settings-row select-row">
-            <label title="WebSocket uses one connection per tab and is not subject to the browser's six-per-origin limit, so many tabs can stay open. Server-sent events is the older transport, kept as a fallback; a tab that cannot open a WebSocket falls back on its own.">
-              <span>Live updates</span>
-              <select id="transport-select">
-                <option value="websocket" selected>WebSocket</option>
-                <option value="sse">Server-sent events</option>
-              </select>
-            </label>
-          </div>
-          <div class="settings-row" id="transport-note"></div>
-        </div>
       </div>
 
       <!-- Third column: behaviour, not appearance.
@@ -2277,7 +2257,7 @@ let modelsResolvedBackend = null;
 let modesResolvedBackend = null;
 
 // Open-ended, capped-backoff auto-retry for the empty-available/unavailable/
-// unreachable cases below. Retrying solely on turn_end (es.onopen can also
+// unreachable cases below. Retrying solely on turn_end (the subscribe ack can also
 // miss it, see loadDriverConfig) left the picker hidden forever whenever the
 // very first answer wasn't resolved AND the user hadn't sent a prompt yet —
 // e.g. the opencode backend's /config/providers fetch racing `opencode
@@ -2328,7 +2308,7 @@ function schedulePickerRetry(kind) {
 // (viewSession()) so a freshly-viewed session never shows a stale reading
 // left over from whatever was viewed before it, for the brief window
 // before that session's own resync (resyncTurnStatus/loadModes/loadModels,
-// all called from es.onopen) completes.
+// all called from the subscribe ack) completes.
 function resetBackendControlsDisplay() {
   contextUsageWrap.classList.remove('show');
   contextUsageFill.classList.remove('warn', 'crit', 'compacting');
@@ -3308,48 +3288,43 @@ localStorage.setItem(LAST_SESSION_KEY, currentSessionId);
   history.replaceState({ sessionId: currentSessionId }, '', url);
 }
 
-// ── Stream transport ──────────────────────────────────────────────────────────
-// WHAT CHANGED AND WHY. This tab used to hold two EventSource connections —
-// one per-session, one global. Browsers cap HTTP/1.1 at SIX connections per
-// origin and an EventSource holds its slot for the tab's whole life, so
-// THREE TABS exhausted the origin budget; and because that budget is shared
-// with ordinary fetches, the fourth tab did not merely miss live updates, it
-// could not load at all. Observed as a tab stuck on "connecting…" against a
-// server that was perfectly healthy.
+// ── The live channel ──────────────────────────────────────────────────────────
+// ONE WebSocket per tab, carrying everything: the transcript of whichever
+// session this tab is viewing, and the global "something changed somewhere"
+// pings that keep the session list and notifications current. Switching
+// sessions is an unsubscribe and a subscribe on a socket that never drops,
+// not a reconnect.
 //
-// WebSockets are not drawn from that pool (Chrome allows ~255 per host,
-// Firefox ~200), so one socket per tab now carries both channels and tab
-// count stops mattering. Switching sessions also stops being a reconnect —
-// it is an unsubscribe and a subscribe on a socket that never drops.
+// WHY ONE SOCKET AND NOT STREAMING HTTP. Browsers cap HTTP/1.1 at SIX
+// connections per origin, and a streaming response holds its slot for as
+// long as it is open — so a handful of tabs each holding a stream exhausts
+// the budget. That budget is shared with ordinary fetches, so the failure is
+// not "stale updates" but a tab whose polls and history requests queue
+// behind connections that never complete, and which therefore never finishes
+// loading at all. WebSockets are not drawn from that pool (~255 per host in
+// Chrome, ~200 in Firefox), which is what makes tab count a non-question.
 //
-// THE COSTS, which are real: the browser no longer reconnects for us and
-// there is no Last-Event-ID, so backoff and re-subscription are this file's
-// job now (see connectWs). A WebSocket is also exempt from CORS, which is
-// why server.py's guard — not the browser — is what keeps a hostile page
-// out, and why the fallback below matters: a viewer deployed against an
-// older server.py would otherwise simply never connect.
+// WHAT THIS FILE OWES AS A RESULT: reconnection is ours. There is no
+// Last-Event-ID and nothing retries on our behalf, so connectWs() owns
+// backoff, and every reconnect re-subscribes and re-seeds from the
+// transcript rather than trying to resume from where it left off.
 //
-// SSE IS STILL HERE and still works. The transport setting picks one, and a
-// WebSocket that never manages to open once falls back on its own.
-//
-// Handlers attach to this bus rather than to a transport, so both paths run
-// byte-identical code and a message cannot be interpreted differently
-// depending on how it arrived.
+// Handlers attach to a bus rather than to the socket, so the socket can be
+// replaced on every reconnect without re-binding anything — and so the
+// handler bodies never have to know how a message arrived.
 const streamBus = new EventTarget();
 let streamHandlersBound = false;
-let es;
-let reconnectTimer;
 
-// MessageEvent (not CustomEvent) so handlers keep reading `e.data` exactly
-// as they did when an EventSource delivered them.
+// MessageEvent rather than CustomEvent so each handler reads `e.data`, which
+// is also what keeps the payload a string that only its own handler parses.
 function emitStream(event, data) {
   streamBus.dispatchEvent(new MessageEvent(event, { data }));
 }
 
-// Bound ONCE for the page's life. The old code re-attached on every
-// reconnect, which was safe only because each reconnect also built a brand
-// new EventSource to attach to; the bus outlives every connection, so
-// binding per connect would double-fire every message after the first drop.
+// Bound ONCE for the page's life, which is why it is separate from
+// connecting. The bus outlives every socket, so binding per connect would
+// double-fire every message after the first reconnect — a duplicated bubble
+// and a doubled token stream, with no error anywhere.
 function bindStreamHandlers() {
   if (streamHandlersBound) return;
   streamHandlersBound = true;
@@ -3498,7 +3473,7 @@ function bindStreamHandlers() {
       // immediately if modesResolved/modelsResolved is already true, so
       // this is a real re-fetch only for the case it exists to cover — the
       // shared model/mode cache was still cold the one time this tab's
-      // es.onopen fired (e.g. right after a driver.mjs restart) and this
+      // this tab first subscribed (e.g. right after a driver.mjs restart) and this
       // session's own turn ending is a good moment to check whether it's
       // populated by now. Not a recurring poll: once resolved, every
       // subsequent turn_end costs nothing.
@@ -3648,58 +3623,23 @@ function bindStreamHandlers() {
 
 }
 
-// Which transport to use. The setting is the user's choice; wsUnavailable is
-// this page's own hard-won knowledge that the server cannot do it, which
-// outranks the preference — a tab that cannot connect is worse than a tab on
-// the older transport.
-let wsUnavailable = false;
-function transportMode() {
-  return (settings.transport === 'sse' || wsUnavailable) ? 'sse' : 'websocket';
-}
-
-// The one entry point. Every existing call site — boot, viewSession(),
-// popstate — keeps working unchanged, which is deliberate: the transport is
-// an implementation detail of "connect", not a new concept for callers.
+// The one entry point, called on boot, from viewSession() and from popstate.
+// Opening the socket and pointing it at a session are the same call because
+// callers only ever want both.
 function connect() {
   bindStreamHandlers();
-  if (transportMode() === 'websocket') connectWs();
-  else connectSse();
+  connectWs();
 }
 
-function connectSse() {
-  es = new EventSource('/events?session=' + encodeURIComponent(currentSessionId) +
-    (backendForCurrentSession() ? '&backend=' + encodeURIComponent(backendForCurrentSession()) : ''));
-
-  es.onopen = () => {
-    setStatus('live', 'live');
-    clearTimeout(reconnectTimer);
-    resyncTurnStatus();
-    loadModes();
-    loadModels();
-  };
-
-  es.onerror = () => {
-    setStatus('error', 'reconnecting…');
-    es.close();
-    reconnectTimer = setTimeout(connectSse, 2000);
-  };
-
-  for (const type of ['message', 'history', 'history-batch', 'status']) {
-    es.addEventListener(type, e => emitStream(type, e.data));
-  }
-}
-
-// ── WebSocket ─────────────────────────────────────────────────────────────
 let ws = null;
 let wsReconnectTimer = null;
 let wsBackoffMs = 1000;
-let wsEverOpened = false;
 let wsSubscribedTo = null;
 
-// Exponential backoff, capped. An EventSource retried on a fixed 2s forever;
-// this is the same idea with a ceiling, because a socket that cannot open is
-// usually a server that is down rather than a packet that was lost, and
-// hammering it every two seconds for an hour helps nobody.
+// Exponential backoff, capped. A socket that will not open usually means the
+// server is down — restarting, redeploying, or not up yet — rather than that
+// a packet was lost, so retrying every second for an hour helps nobody. The
+// cap keeps recovery prompt once it does come back.
 const WS_BACKOFF_MAX_MS = 15000;
 
 function connectWs() {
@@ -3711,16 +3651,9 @@ function connectWs() {
   }
   clearTimeout(wsReconnectTimer);
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  try {
-    ws = new WebSocket(`${scheme}//${location.host}/ws`);
-  } catch {
-    wsUnavailable = true;
-    connectSse();
-    return;
-  }
+  ws = new WebSocket(`${scheme}//${location.host}/ws`);
 
   ws.onopen = () => {
-    wsEverOpened = true;
     wsBackoffMs = 1000;
     wsSubscribedTo = null;       // a fresh socket knows nothing
     wsSubscribeCurrent();
@@ -3734,12 +3667,11 @@ function connectWs() {
     // The server stops sending on unsubscribe, but one can be in flight.
     if (frame.session && frame.session !== currentSessionId) return;
     if (frame.event === 'subscribed') {
-      // The WebSocket equivalent of EventSource's 'open', and a slightly
-      // better one: it means this SUBSCRIPTION is live, not merely that a
-      // socket exists — so on a session switch it cannot fire for the
-      // session being left. A cold session's transcript is still being
-      // fetched server-side at this point and arrives moments later as its
-      // own history-batch, exactly as it does over SSE.
+      // The ack this tab's own setup is gated on. It means this
+      // SUBSCRIPTION is live, not merely that a socket exists — so on a
+      // session switch it cannot fire for the session being left. A cold
+      // session's transcript is still being fetched server-side at this
+      // point and arrives moments later as its own history-batch.
       setStatus('live', 'live');
       resyncTurnStatus();
       loadModes();
@@ -3749,23 +3681,13 @@ function connectWs() {
     emitStream(frame.event, frame.data);
   };
 
+  // Every way a connection can end arrives here — refused, dropped, or
+  // closed by a server going down — and all of them want the same thing:
+  // keep trying. There is no terminal failure to distinguish, because a
+  // server that is not answering now is one that may answer in a moment.
   ws.onclose = () => {
     ws = null;
     wsSubscribedTo = null;
-    // Never opened even once: assume this server has no /ws (a viewer
-    // deployed ahead of its server.py is the expected case) and switch for
-    // the rest of this page's life rather than retrying something that
-    // cannot work.
-    if (!wsEverOpened) {
-      console.warn('WebSocket unavailable — falling back to SSE for this page.');
-      wsUnavailable = true;
-      setStatus('error', 'reconnecting…');
-      connectSse();
-      // The settings panel must not keep claiming a transport this page has
-      // already given up on.
-      try { refreshTransportNote(); } catch { /* panel not built yet */ }
-      return;
-    }
     setStatus('error', 'reconnecting…');
     wsReconnectTimer = setTimeout(connectWs, wsBackoffMs);
     wsBackoffMs = Math.min(wsBackoffMs * 2, WS_BACKOFF_MAX_MS);
@@ -3791,10 +3713,10 @@ function wsSubscribeCurrent() {
 }
 
 // Switch THIS TAB's view to a different session id — entirely client-side
-// now (no /switch-session or /new-session driver endpoint anymore): closes
-// the current EventSource, points a new one at /events?session=<id>, and
-// lets that connection's own 'history' replay (already scoped correctly by
-// server.py) populate the feed. This is also what replaces the old
+// now (no /switch-session or /new-session driver endpoint anymore): it
+// re-points the live socket's subscription at the new id and lets the
+// replay that subscribing triggers (already scoped correctly by server.py)
+// populate the feed. This is also what replaces the old
 // driver-pushed 'reset' broadcast — that only made sense when every
 // connected tab shared one "current" session to be reset onto; now each tab
 // asks for exactly the session it wants and nothing else is affected.
@@ -3864,8 +3786,8 @@ function viewSession(sessionId, { updateUrl = true, isNewSession = false, knownC
   // resyncTurnStatus() flips it back to Stop a moment later. Scoped to
   // exactly the one case where the answer is already known for certain.
   if (isNewSession) setTurnInFlight(false);
-  clearTimeout(reconnectTimer);
-  if (es) es.close();
+  // NOT a reconnect: connect() finds the socket already open and simply
+  // re-points its subscription, which is why switching sessions is instant.
   connect();
   if (sessionsPanel.classList.contains('open')) renderSessionsList(); // refresh "current" highlight
 }
@@ -3910,13 +3832,6 @@ const SETTINGS_DEFAULTS = {
   // degrade to the tab-title flag instead of silently doing nothing — the
   // reason is spelled out in the settings panel (see refreshNotifyUi).
   notify: false, notifySound: false,
-  // 'websocket' | 'sse'. WebSocket by default because the connection budget
-  // it exists to escape is a hard browser limit, not a tuning knob — three
-  // tabs on SSE exhausted it. 'sse' is kept as a deliberate escape hatch:
-  // the old transport is still fully implemented, and a page that cannot
-  // open a socket at all falls back on its own regardless of this (see
-  // wsUnavailable), so this setting is for choosing, not for rescuing.
-  transport: 'websocket',
 };
 
 function loadSettings() {
@@ -4094,7 +4009,6 @@ notifyToggle.addEventListener('change', async () => {
   }
   saveSettings();
   refreshNotifyUi();
-  updateMetaSubscription();
 });
 
 notifySound.addEventListener('change', () => {
@@ -5703,41 +5617,6 @@ sessionsLayoutSelect.addEventListener('change', () => {
   renderSessionsList();
 });
 
-const transportSelect = document.getElementById('transport-select');
-const transportNote = document.getElementById('transport-note');
-
-// Says what is ACTUALLY in use, which can differ from what is selected: a
-// page that failed to open a socket has fallen back for its lifetime, and
-// showing the preference alone would leave someone certain they were on a
-// transport they were not.
-function refreshTransportNote() {
-  if (!transportNote) return;
-  if (wsUnavailable && settings.transport === 'websocket') {
-    transportNote.textContent = 'Using server-sent events — this server did not accept a WebSocket.';
-  } else if (transportMode() === 'sse') {
-    transportNote.textContent = 'Each tab holds two connections; browsers allow six per origin.';
-  } else {
-    transportNote.textContent = 'One connection per tab, exempt from the six-per-origin limit.';
-  }
-}
-
-transportSelect?.addEventListener('change', () => {
-  settings.transport = transportSelect.value;
-  saveSettings();
-  // Switching transport mid-session would mean tearing down and rebuilding
-  // the live connection while a turn may be streaming into it. A reload is
-  // one keystroke and is the only version of this that cannot half-apply.
-  refreshTransportNote();
-  transportNote.textContent += ' Reload to apply.';
-});
-
-// Initialised HERE rather than with the other selects further up: both the
-// element handle and refreshTransportNote are consts declared just above, so
-// touching them earlier would hit the temporal dead zone and throw during
-// boot — which, in this file, means a page stuck on "connecting…".
-if (transportSelect) transportSelect.value = settings.transport;
-refreshTransportNote();
-
 // 'shown' needs the itemized unreachable list, which the driver only
 // bothers assembling (raw transcript reads, not the cheap SDK path) when
 // asked for via ?includeUnreachable=1 — so switching into or out of that
@@ -5917,7 +5796,7 @@ async function loadDriverConfig() {
     driverBase = `${location.protocol}//${location.hostname}:${cfg.driverPort}`;
     // connect() and loadDriverConfig() both fire from the same window.load
     // handler, racing each other — resyncTurnStatus()/loadModes()/
-    // loadModels() are also called from es.onopen (see connect()), but ALL
+    // loadModels() are also called on the subscribe ack (see connectWs), but ALL
     // THREE silently no-op if driverBase isn't set yet (each starts with
     // `if (!driverBase) return;`), and nothing else ever retries them. If
     // the SSE connection happens to finish opening before this /config
@@ -6075,7 +5954,7 @@ async function resyncTurnStatus() {
 // concept at all (Claude Code has no mode/agent concept; a backend not
 // exposing listModels() has no model-switcher either) — the <select> stays
 // hidden rather than rendering empty. Re-fetched on every session switch/
-// reconnect (see es.onopen above) since a different session can be on a
+// reconnect (see the subscribe ack above) since a different session can be on a
 // different backend entirely.
 async function loadModes() {
   if (!driverBase || modesResolved) return;
@@ -7096,32 +6975,6 @@ function pokeSessionsListIfOpen() {
   }
 }
 
-// pokeSessionsListIfOpen() only covers the session THIS tab already has a
-// live SSE connection to (whatever it's currently viewing) — a *different*
-// session's turn starting/ending has no signal to piggyback on at all,
-// since each /events stream is scoped to one session by design. This
-// separate, global /events-meta channel (server.py's meta_clients, not
-// nested under any one session) fills that gap: a tab subscribes to it and
-// gets a lightweight ping whenever *any* session's turn or
-// permission/question state changes, regardless of whether this tab is
-// looking at that session at all.
-//
-// Two independent subscribers now: the sessions panel (refresh the list
-// while it's open) and desktop notifications (announce any session's turn
-// ending, panel open or not). Either one alone is reason enough to hold the
-// connection open, which is why the lifecycle runs through
-// metaSubscriptionWanted() rather than testing the panel directly.
-let metaEventSource = null;
-let metaRetryTimer = null;
-function metaSubscriptionWanted() {
-  // Now unconditional. Three subscribers depend on it — the sessions panel
-  // while open, desktop notifications when enabled, and the global
-  // pending-approval indicator, which has to be right whether or not either
-  // of the other two is active. The cost is one held connection (and one
-  // server.py thread) per tab for the page's lifetime, which is the same
-  // tradeoff the per-session /events connections already make.
-  return true;
-}
 // The global channel's shared handling, reached from either transport: the
 // WebSocket carries it inline on the one socket, SSE opens a second
 // connection for it. Factored out so the two cannot drift — the whole point
@@ -7138,45 +6991,12 @@ function onMetaChange(data) {
   if (delegatedChildren.length) refreshSubAgents();
 }
 
-function startMetaSubscription() {
-  // On the WebSocket transport there is nothing to start: meta frames
-  // arrive on the same socket as everything else, which is the entire point
-  // of the change. Returning here (rather than at every call site) keeps the
-  // sessions panel, the notification setup and the repair path below from
-  // each needing to know which transport is live.
-  if (transportMode() === 'websocket') return;
-  stopMetaSubscription();
-  metaEventSource = new EventSource('/events-meta');
-  // EventSource reconnects on its own for transient drops, but gives up for
-  // good on a protocol-level rejection. Only that terminal case is handled
-  // here, on the same 2s cadence as the per-session stream's onerror.
-  metaEventSource.onerror = () => {
-    if (metaEventSource && metaEventSource.readyState === EventSource.CLOSED) {
-      stopMetaSubscription();
-      metaRetryTimer = setTimeout(updateMetaSubscription, 2000);
-    }
-  };
-  metaEventSource.addEventListener('change', (e) => {
-    // Self-closing on the next event rather than tracked against every
-    // place that can close the panel, same rationale as the poll timer
-    // below — simpler than pairing a stop call with each close path, at
-    // the cost of one open-but-idle connection until the next change
-    // happens anywhere (already the same tradeoff the main per-session
-    // /events connections make, which also stay open indefinitely once
-    // a tab connects).
-    if (!metaSubscriptionWanted()) {
-      stopMetaSubscription();
-      return;
-    }
-    onMetaChange(e.data);
-  });
-}
 
 // The payload (server.py's broadcast_meta) was carried for years without a
 // consumer; this is it. Events for the session this tab is *viewing* are
-// deliberately ignored here — that session's own /events stream already
-// delivered the same thing with a richer payload, and acting on both would
-// announce every turn twice.
+// deliberately ignored here — this tab's own subscription already delivered
+// the same thing with a richer payload, and acting on both would announce
+// every turn twice.
 function handleMetaChange(e) {
   let m;
   try { m = JSON.parse(e.data); } catch { return; }
@@ -7193,24 +7013,6 @@ function handleMetaChange(e) {
 }
 
 // Called whenever either reason to be subscribed changes.
-function updateMetaSubscription() {
-  if (!metaSubscriptionWanted()) { stopMetaSubscription(); return; }
-  // readyState matters as much as existence. An EventSource gives up
-  // permanently (CLOSED) on a non-2xx response or a wrong Content-Type —
-  // e.g. hitting the viewer mid-restart — and a dead-but-non-null handle
-  // would otherwise wedge this forever, since no further 'change' event can
-  // arrive to trip the self-closing guard either. Before this ran only from
-  // openSessionsPanel, which re-created the stream unconditionally and so
-  // repaired it by accident; now the repair has to be deliberate.
-  if (!metaEventSource || metaEventSource.readyState === EventSource.CLOSED) {
-    startMetaSubscription();
-  }
-}
-function stopMetaSubscription() {
-  clearTimeout(metaRetryTimer);
-  metaRetryTimer = null;
-  if (metaEventSource) { metaEventSource.onerror = null; metaEventSource.close(); metaEventSource = null; }
-}
 
 // Now purely a safety net (the meta subscription above is the real-time
 // path) — covers a dropped/buffered SSE connection that hasn't been
@@ -7231,16 +7033,12 @@ function startSessionsPoll() {
 async function openSessionsPanel() {
   if (sessionsPanel.classList.contains('open')) {
     sessionsPanel.classList.remove('open');
-    // Not an unconditional stop any more: notifications may still want the
-    // stream even with the panel shut.
-    updateMetaSubscription();
     return;
   }
   if (!driverBase) return;
   sessionsList.innerHTML = '<div class="palette-empty">Loading…</div>';
   sessionsPanel.classList.add('open');
   await refreshSessionsList();
-  updateMetaSubscription();
   startSessionsPoll();
 }
 
@@ -7741,12 +7539,6 @@ for (const tab of sessionsTabs) {
 
 sessionsBtn.addEventListener('click', openSessionsPanel);
 
-// Notifications need the cross-session stream from the moment the page
-// loads, not just while the sessions panel happens to be open — the whole
-// point is hearing about a session this tab isn't watching. Placed here,
-// after sessionsPanel is in scope, rather than beside the other settings
-// initialisation further up.
-updateMetaSubscription();
 // ── New-chat project picker ─────────────────────────────────────────────────
 const newChatPicker = document.getElementById('new-chat-picker');
 
@@ -8366,11 +8158,11 @@ document.addEventListener('click', (e) => {
 // refreshSessionsList() needs — see its own `if (!driverBase) return;`
 // guard), and refreshSessionsList() must resolve before connect() so
 // backendForCurrentSession() has a real answer for currentSessionId on this
-// very first connect. Without this, the very first EventSource of any page
+// very first connect. Without this, the very first subscription of any page
 // load — restoring a session from the URL/localStorage, as opposed to a
 // fresh "New chat" (which sets its own backend immediately via
 // pendingBackendForNewSession, untouched by this) — went out with no
-// &backend= at all, since sessionBackends only gets populated by
+// backend at all, since sessionBackends only gets populated by
 // refreshSessionsList(), which itself was previously only ever called from
 // openSessionsPanel(). server.py would then silently default to the CLI's
 // --backend flag; if that guessed wrong for this particular session,

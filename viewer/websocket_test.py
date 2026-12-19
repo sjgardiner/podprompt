@@ -3,12 +3,11 @@
 
 Run: python3 viewer/websocket_test.py
 
-WHY THIS FILE IS WORTH ITS LENGTH. The WebSocket transport replaced two
-EventSource streams whose framing was the browser's problem. It is now ours,
-and hand-rolled framing fails in a particular way: not with an exception, but
-with a peer that silently stops making sense, because a single byte of
-misalignment desynchronises the stream for good. None of that is visible from
-the application layer, and none of it reproduces reliably by hand.
+WHY THIS FILE IS WORTH ITS LENGTH. Framing is this server's job, and
+hand-rolled framing fails in a particular way: not with an exception, but with
+a peer that silently stops making sense, because a single byte of misalignment
+desynchronises the stream for good. None of that is visible from the
+application layer, and none of it reproduces reliably by hand.
 
 So the codec is pure — no socket, no handler, no state — and everything that
 can be checked without a network is checked here: the length-form boundaries
@@ -175,9 +174,10 @@ def main():
     check("reassembly yields the message", a[2] + b[2] == b"frag-ment")
 
     # ── The wire envelope ───────────────────────────────────────────────
-    # It carries the SAME (event, data-string) pair SSE sends. That is what
-    # lets the browser run one set of handlers for both transports, so this
-    # shape is load-bearing rather than cosmetic.
+    # The payload stays a JSON *string* inside the envelope. Routing a
+    # frame therefore never requires parsing what it carries, and each
+    # handler in the browser parses only its own — so this shape is
+    # load-bearing rather than cosmetic.
     conn = S.WSConn()
     conn.send_event("session", "message", '{"id":"m1"}', "sess-1")
     opcode, payload = conn.q.get_nowait()
@@ -186,7 +186,7 @@ def main():
     check("the envelope names its channel", env["ch"] == "session")
     check("the envelope names its event", env["event"] == "message")
     check("the envelope names its session", env["session"] == "sess-1")
-    check("the payload stays a JSON string, as SSE sends it",
+    check("the payload stays an unparsed JSON string",
           env["data"] == '{"id":"m1"}', env["data"])
 
     meta = S.WSConn()

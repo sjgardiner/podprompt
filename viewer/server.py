@@ -7,12 +7,12 @@ KaTeX math, syntax-highlighted code).
 
 This server is a plain broadcast relay: driver.mjs (the Agent SDK-based
 bidirectional driver) POSTs every message the browser should see to
-/message, and this server fans it out over Server-Sent Events to any
-connected browser tabs.
+/message, and this server fans it out over a WebSocket to any connected
+browser tabs.
 
 Multi-session: state is keyed by session id, not global. Each browser tab
-opens /events?session=<id> for whatever session it's currently viewing, and
-only ever sees that session's messages — a different tab (or the same tab,
+subscribes to whatever session it is currently viewing, and only ever sees
+that session's messages — a different tab (or the same tab,
 later) can independently view a different session at the same time, and a
 turn running in one session has zero effect on any other session's feed.
 There is deliberately no server-side notion of "the current session"
@@ -86,13 +86,13 @@ DRIVER_SOCKET = os.environ.get("PODPROMPT_DRIVER_SOCKET") or ""
 #
 # Why this exists, briefly: this server used to send
 # `Access-Control-Allow-Origin: *` and check nothing, so any page the user had
-# open could read /events — every session's full transcript — and POST
+# open could read every session's full transcript — and POST
 # /message to forge chat content into the UI. See design/auth.md.
 #
 # Why a MISSING Origin is allowed: a browser sets Origin on everything except a
 # same-origin GET/HEAD, and cannot suppress it (forbidden header name). A
 # hostile page is cross-origin by definition, so absence means either this
-# server's own page fetching /events and /config, or a non-browser caller —
+# server's own page fetching /ws and /config, or a non-browser caller —
 # driver.mjs posting to /message and /status. Rejecting those would break the
 # product without stopping an attacker. The other-local-user case is the
 # transport's job, not this check's.
@@ -247,49 +247,42 @@ def _driver_get(path, timeout=15):
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return resp.read()
 
-# ── WebSocket transport ─────────────────────────────────────────────────────
-# WHY THIS EXISTS, and it is not "websockets are nicer".
+# ── The live channel ────────────────────────────────────────────────────────
+# One WebSocket per tab, carrying everything: the transcript of whichever
+# session that tab is viewing, and the global "something changed somewhere"
+# pings. A tab subscribes and unsubscribes as the user moves between
+# sessions; the socket itself never drops.
 #
-# Browsers cap simultaneous HTTP/1.1 connections at SIX PER ORIGIN, and an
-# EventSource holds its slot for as long as the tab lives. Each tab held two
-# (/events and /events-meta), so THREE TABS consumed the entire origin budget
-# — and the budget is shared with ordinary fetches, so at that point the
-# session-list polls and /session-history calls queued behind streams that
-# never complete. The symptom was a tab stuck on "connecting…" forever while
-# the server was perfectly healthy and happily served a seventh connection to
-# curl. Measured, not theorised: six ESTABLISHED sockets, exactly the cap.
+# WHY A WEBSOCKET AND NOT A STREAMING HTTP RESPONSE. Browsers cap
+# simultaneous HTTP/1.1 connections at SIX PER ORIGIN, and a streaming
+# response holds its slot for as long as it is open. That budget is shared
+# with ordinary fetches, so a handful of tabs holding streams starves the
+# session-list polls and history fetches behind connections that never
+# complete — and a queued request does not error, so the tab simply never
+# finishes loading. WebSockets are not drawn from that pool at all (~255 per
+# host in Chrome, ~200 in Firefox), which is what makes tab count a
+# non-question rather than a smaller number to ration.
 #
-# WebSocket connections do not come out of that pool at all. Chrome allows
-# ~255 per host and Firefox ~200, so tab count stops being an architectural
-# concern rather than being rationed by a smaller number. One connection per
-# tab now carries BOTH the per-session stream and the global one, with
-# subscribe/unsubscribe replacing the session id in the URL.
+# WHAT IT COSTS, because the next person deserves the downsides too:
 #
-# THE DOWNSIDES, because they are real and the next person deserves them:
-#
-#   * This is hand-rolled framing. The protocol subset below is small, but
-#     masking, fragmentation and the 126/127 length forms are a genuinely new
-#     class of bug for this file, which until now only ever wrote text. The
-#     codec is kept PURE and separately tested (websocket_test.py) precisely
-#     because that is the part most likely to be subtly wrong.
+#   * The framing below is hand-rolled. The subset is small, but masking,
+#     fragmentation and the 126/127 length forms fail by DESYNCHRONISING
+#     rather than by raising — one byte of misalignment and the peer stops
+#     making sense for good. The codec is therefore kept pure and tested
+#     separately (websocket_test.py), and the socket handling on top of it
+#     has its own end-to-end tests (websocket_e2e_test.py).
 #   * CORS DOES NOT APPLY TO WEBSOCKETS. Any page on the internet may open
 #     one to this port; the browser will not stop it. The handshake does
-#     carry Origin, so guard() — which already runs first in do_GET and so
-#     covers this route for free — stops being defence in depth and becomes
-#     the only thing between a hostile page and every transcript here.
-#   * No automatic reconnect and no Last-Event-ID. EventSource gave both for
-#     free; the client now owns reconnect, backoff and re-subscription. It
-#     reseeds from /session-history, which it already did, so nothing is
-#     lost — but it is code that used to be the browser's problem.
-#   * Still a thread per connection (plus a writer thread), exactly as the
-#     SSE path was. The connection ceiling moved; the server's own cost per
-#     connection did not.
-#   * Harder to poke by hand. `curl -N /events` printed a readable stream;
-#     the equivalent here needs a client that speaks frames.
-#
-# SSE REMAINS, and is not deprecated by this comment: /events and
-# /events-meta are untouched, and the viewer falls back to them when the
-# upgrade fails. Deleting them is a separate decision from adding this.
+#     carry Origin, so guard() — which runs first in do_GET and so covers
+#     this route structurally — is not defence in depth here. It is the only
+#     thing between a hostile page and every transcript on this machine.
+#   * Reconnection is the client's job. There is no Last-Event-ID and no
+#     automatic retry; viewer.html owns backoff and re-subscription, and
+#     re-seeds from the transcript on every reconnect.
+#   * A thread per connection, plus a writer thread. Fine at the scale this
+#     serves, and worth remembering if that ever stops being true.
+#   * Not readable with curl. Inspecting the stream needs a client that
+#     speaks frames — websocket_e2e_test.py's WSClient is the one to borrow.
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # A browser tab sends subscribe/unsubscribe and nothing else, so anything
 # approaching this size is a bug or an attack rather than traffic.
@@ -395,11 +388,10 @@ class WSConn:
     def send_event(self, channel: str, event: str, data: str, session: str | None = None) -> bool:
         """The wire envelope.
 
-        It deliberately carries the SAME (event, data) pair the SSE path
-        sends, with `data` left as the JSON *string* rather than a parsed
-        object. That is not laziness: it lets the browser reuse its existing
-        per-event handlers verbatim across both transports, so the migration
-        cannot change how a single message is interpreted.
+        `data` is left as a JSON *string* rather than a parsed object. The
+        browser has one handler per event name, each of which parses its own
+        payload; keeping the envelope and the payload separately encoded
+        means routing a frame never requires understanding it.
         """
         return self.send(0x1, json.dumps(
             {"ch": channel, "event": event, "session": session, "data": data}).encode())
@@ -442,7 +434,11 @@ def ws_broadcast_meta(data: str):
 
 # ── Per-session shared state ────────────────────────────────────────────────────
 # sessionId -> {"log": [...], "seeded": bool, "seeding": bool, "retry_scheduled": bool,
-#               "history_ids": set, "clients": [Queue, ...], "last_status": {type: payload}}
+#               "history_ids": set, "last_status": {type: payload}}
+# Note there is no subscriber list here: who is watching a session lives on
+# the connections (WSConn.subs), not on the session, because one connection
+# watches one session at a time and the reverse was only ever true when each
+# subscription had its own socket.
 sessions: dict[str, dict] = {}
 sessions_lock = threading.Lock()
 DRIVER_PORT: int | None = None
@@ -460,46 +456,32 @@ def _get_session(session_id: str) -> dict:
         s = sessions.get(session_id)
         if s is None:
             s = {"log": [], "seeded": False, "seeding": False, "retry_scheduled": False,
-                 "history_ids": set(), "clients": [], "last_status": {}}
+                 "history_ids": set(), "last_status": {}}
             sessions[session_id] = s
         return s
 
 
 def broadcast_to(session_id: str, event: str, data: str):
-    s = _get_session(session_id)
-    payload = f"event: {event}\ndata: {data}\n\n"
-    dead = []
-    with sessions_lock:
-        for q in s["clients"]:
-            try:
-                q.put_nowait(payload)
-            except Exception:
-                dead.append(q)
-        for q in dead:
-            s["clients"].remove(q)
-    # The same event, to whatever tabs are on the WebSocket transport.
-    # OUTSIDE the lock above, deliberately: sessions_lock is a plain Lock and
-    # ws_broadcast_session takes it for itself, so calling it from inside
-    # would deadlock the first message this server ever sent.
+    # Ensures the session's state exists even when nobody is watching it:
+    # _emit's log has to be kept whether or not a tab is subscribed, so that
+    # one connecting later gets the whole transcript.
+    _get_session(session_id)
     ws_broadcast_session(session_id, event, data)
 
 
 # ── Cross-session "something changed" notifications ─────────────────────────
 # The sessions panel wants near-instant badge updates not just for whatever
 # session a tab happens to be viewing (that already gets pokes over the
-# per-session channel above), but for *any* session — including ones this
-# tab has no live connection to at all, since each /events stream is scoped
-# to one session by design. This is a separate, global, log-free broadcast
-# list (not nested under any one session's state) that any tab subscribes to
-# only while its sessions panel is open, receiving a lightweight ping
-# whenever a turn starts/ends or a permission/question appears or resolves
-# in *any* session. The client doesn't need to know which session or what
-# changed — the payload is carried mostly for future use, not because the
-# client acts on it today — it just triggers a refetch of the full list
-# either way.
-meta_clients: list[Queue] = []
-
-
+# per-session channel above), but for *any* session — including ones this tab
+# is not subscribed to, since a subscription is scoped to one session by
+# design. This is the global, log-free channel: a lightweight ping whenever a
+# turn starts/ends or a permission/question appears or resolves in *any*
+# session. The client doesn't need to know which session or what changed — the
+# payload is carried mostly for future use, not because the client acts on it
+# today — it just triggers a refetch of the full list either way.
+#
+# Every connection receives it, with no subscription, which is why it costs
+# nothing to deliver: it rides the socket the tab already has.
 def broadcast_meta(session_id: str, kind: str, detail: str | None = None, ref: str | None = None):
     # `detail` refines `kind` for clients that act on the ping rather than
     # just refetching the session list: "completed"/"aborted"/"error" for a
@@ -513,20 +495,8 @@ def broadcast_meta(session_id: str, kind: str, detail: str | None = None, ref: s
     # message id); without it two approvals raised seconds apart look like one
     # repeated event and the second — which the turn is blocked on — would be
     # silently deduplicated away by the client.
-    data = json.dumps({'sessionId': session_id, 'kind': kind, 'detail': detail, 'ref': ref})
-    payload = f"event: change\ndata: {data}\n\n"
-    dead = []
-    with sessions_lock:
-        for q in meta_clients:
-            try:
-                q.put_nowait(payload)
-            except Exception:
-                dead.append(q)
-        for q in dead:
-            meta_clients.remove(q)
-    # Same event to the WebSocket tabs. See broadcast_to for why this is
-    # outside the lock.
-    ws_broadcast_meta(data)
+    ws_broadcast_meta(json.dumps(
+        {'sessionId': session_id, 'kind': kind, 'detail': detail, 'ref': ref}))
 
 
 def _emit(session_id: str, event: str, entry: dict):
@@ -589,7 +559,7 @@ def _ensure_seeded(session_id: str, backend: str | None = None):
     # turn's own messages behind the fetch. Nothing needs the fetch to have
     # completed BEFORE a connect or a turn_start anymore; a connect replays
     # whatever the log already holds and is topped up by a seed-drain re-check
-    # (see /events), and a turn's live messages broadcast independently of the
+    # (see _ws_seed), and a turn's live messages broadcast independently of the
     # log's seeding state. History simply appears above the live content when
     # it becomes available; a background retry chain (see _schedule_seed_retry)
     # — armed by turn_start and connects too — keeps an unseeded session
@@ -634,7 +604,7 @@ def _seed_worker(session_id: str, backend: str | None):
         # disagree. THIS is the path that was dropping it — a PEER bubble
         # became YOU on every reload, because the entry was built from an
         # explicit field list that simply had no `origin` in it. The driver
-        # supplies it (see inferOriginFromText), /events hands the whole
+        # supplies it (see inferOriginFromText), a subscription hands the whole
         # entry back verbatim, and only this construction lost it.
         if h.get("origin"):
             entry["origin"] = h["origin"]
@@ -652,7 +622,7 @@ def _seed_worker(session_id: str, backend: str | None):
         # positive. Survivors are older than everything already in the log, so
         # they go at the front as a contiguous block, and their ids are
         # recorded in s["history_ids"] so a tab that connected mid-fetch can
-        # be topped up precisely (see /events' seed-drain) without ever
+        # be topped up precisely (see _ws_seed's seed-drain) without ever
         # mistaking a post-snapshot LIVE entry for history.
         existing_triples = {(e.get("id"), e.get("role"), e.get("text")) for e in s["log"]}
         new_entries = [e for e in entries if (e.get("id"), e.get("role"), e.get("text")) not in existing_triples]
@@ -927,12 +897,15 @@ class Handler(BaseHTTPRequestHandler):
                 conn.subs.discard(session_id)
 
     def _ws_seed(self, conn: "WSConn", session_id: str, backend: str | None):
-        """Everything /events replays on connect, to one subscriber.
+        """Replay a session's state to one subscriber.
 
-        Kept deliberately parallel to that handler — including the seed-drain
-        below — because the two transports replaying history differently is
-        exactly the kind of divergence that shows up as "it only happens in
-        one tab" months later.
+        Everything a tab needs to render the session as it stands right now:
+        the transcript so far, any still-current gauge readings, and the
+        late-history drain below. Sent on every subscribe, which means a
+        reconnect and a first connect are the same code path — there is no
+        "resume from where you were", and deliberately so, because a
+        resumption protocol is a second way to be wrong about what a tab has
+        already seen.
         """
         _ensure_seeded(session_id, backend)
         s = _get_session(session_id)
@@ -940,27 +913,31 @@ class Handler(BaseHTTPRequestHandler):
             log_snapshot = list(s["log"])
             status_snapshot = list(s["last_status"].values())
         if log_snapshot:
-            # One frame rather than SSE's one event per entry. The client
-            # handles both identically; this is simply cheaper for a long
-            # transcript, and no byte of it is on the critical path twice.
+            # One frame for the whole transcript rather than one per entry:
+            # a long session is a single large frame instead of several
+            # hundred small ones, and the client front-inserts the batch in
+            # one pass.
             conn.send_event("session", "history-batch", json.dumps(log_snapshot), session_id)
         for status_payload in status_snapshot:
             conn.send_event("session", "status", json.dumps(status_payload), session_id)
         # Seed-drain, for the window where a background _seed_worker merged
         # history between the snapshot above and this subscription landing.
-        # See /events for the full explanation of why this is not redundant.
+        # Not redundant with the snapshot above: the worker may have merged
+        # history in the window between reading it and this subscription
+        # being registered, and that broadcast went only to tabs already
+        # subscribed.
         with sessions_lock:
             snapshot_ids = {e.get("id") for e in log_snapshot}
             late_history = [e for e in s["log"]
                             if e.get("id") in s["history_ids"] and e.get("id") not in snapshot_ids]
         if late_history:
             conn.send_event("session", "history-batch", json.dumps(late_history), session_id)
-        # The client's equivalent of EventSource's 'open'. It means "this
+        # The ack the client gates its own setup on. It means "this
         # subscription is live and whatever history was ALREADY HERE has
         # been sent" — not "all history has arrived". A cold session's
         # transcript is still being fetched by a background _seed_worker at
         # this point and lands moments later as its own history-batch
-        # broadcast, exactly as it does on the SSE path. Verified against a
+        # broadcast moments later. Verified against a
         # real 365-row session: a warm session replays before this ack, a
         # cold one after it.
         conn.send_event("session", "subscribed", json.dumps({"session": session_id}), session_id)
@@ -1013,136 +990,6 @@ class Handler(BaseHTTPRequestHandler):
                 b"Sec-WebSocket-Accept: " + ws_accept_key(key).encode() + b"\r\n\r\n")
             self.wfile.flush()
             self._serve_ws()
-
-        elif path == "/events":
-            if not session_id:
-                self.send_response(400)
-                self.end_headers()
-                return
-
-            _ensure_seeded(session_id, backend)
-            s = _get_session(session_id)
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_cors()
-            self.end_headers()
-
-            q: Queue = Queue()
-            with sessions_lock:
-                s["clients"].append(q)
-                log_snapshot = list(s["log"])
-                status_snapshot = list(s["last_status"].values())
-
-            try:
-                # Browsers' EventSource doesn't fire 'open' on response
-                # headers alone — in practice it waits for the first actual
-                # body byte. A brand-new session (e.g. just minted client-side
-                # for "New chat") has an empty log_snapshot below, so without
-                # this, nothing would be written at all until either a real
-                # message arrives or the idle-ping timeout below first fires
-                # — up to 15s during which the browser's 'open' handler (and
-                # everything gated behind it, like the turn-in-flight resync)
-                # never runs. Confirmed via a HAR capture: an empty session's
-                # /events response was 0 bytes until the 15s ping. Sending
-                # this unconditionally, before the history replay, means
-                # there's always at least one byte on the wire immediately
-                # regardless of whether this session has any history yet.
-                self.wfile.write(b": connected\n\n")
-                self.wfile.flush()
-
-                # Replay this session's history for late-joining/reconnecting
-                # tabs, or for a tab switching to view this session for the
-                # first time in this browser session.
-                for entry in log_snapshot:
-                    payload = f"event: history\ndata: {json.dumps(entry)}\n\n"
-                    self.wfile.write(payload.encode())
-                self.wfile.flush()
-
-                # Restore any "current gauge reading" statuses (plan_usage/
-                # context_usage/spend — see GAUGE_STATUS_TYPES) so the
-                # usage bars reappear immediately on connect instead of
-                # staying hidden until the next turn happens to rebroadcast
-                # them. Sent as plain "status" events, same as live ones —
-                # the client can't tell (and doesn't need to) the difference.
-                for status_payload in status_snapshot:
-                    payload = f"event: status\ndata: {json.dumps(status_payload)}\n\n"
-                    self.wfile.write(payload.encode())
-                self.wfile.flush()
-
-                # Seed-drain: a background _seed_worker may have merged this
-                # session's history in the gap between the log_snapshot read
-                # above and this tab's queue joining the broadcast list — in
-                # that window the worker's own "history-batch" broadcast went
-                # only to clients already subscribed, so this tab would have
-                # missed the session's one history batch for its whole life.
-                # Re-scan the log for entries tagged as history-seeded
-                # (s["history_ids"]) that weren't in the snapshot and replay
-                # just those. The tag is what keeps this from catching
-                # post-snapshot LIVE entries (which stream to this tab over
-                # the queue right after anyway) and wrongly front-placing
-                # them above anything older. Any double-delivery with a
-                # worker broadcast is harmless — the client upserts by id.
-                with sessions_lock:
-                    snapshot_ids = {e.get("id") for e in log_snapshot}
-                    late_history = [e for e in s["log"]
-                                    if e.get("id") in s["history_ids"] and e.get("id") not in snapshot_ids]
-                if late_history:
-                    payload = f"event: history-batch\ndata: {json.dumps(late_history)}\n\n"
-                    self.wfile.write(payload.encode())
-                    self.wfile.flush()
-
-                while True:
-                    try:
-                        chunk = q.get(timeout=15)
-                        self.wfile.write(chunk.encode())
-                        self.wfile.flush()
-                    except Empty:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                with sessions_lock:
-                    if q in s["clients"]:
-                        s["clients"].remove(q)
-
-        elif path == "/events-meta":
-            # No session param, no history replay — this is a live-only
-            # "something changed somewhere" channel, not a per-session message
-            # log. Two kinds of subscriber now: a tab with its sessions panel
-            # open (refetches /sessions on each ping) and a tab with desktop
-            # notifications enabled, which holds it open for the whole page
-            # lifetime — so unlike before, this is no longer a short-lived
-            # connection. Each one pins a thread in the blocking loop below,
-            # which is fine at the handful-of-tabs scale this serves but is
-            # worth remembering if that ever stops being true.
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_cors()
-            self.end_headers()
-
-            q: Queue = Queue()
-            with sessions_lock:
-                meta_clients.append(q)
-
-            try:
-                while True:
-                    try:
-                        chunk = q.get(timeout=15)
-                        self.wfile.write(chunk.encode())
-                        self.wfile.flush()
-                    except Empty:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                with sessions_lock:
-                    if q in meta_clients:
-                        meta_clients.remove(q)
 
         elif path == "/config":
             body = json.dumps({"driverPort": DRIVER_PORT}).encode()
@@ -1244,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
             if payload.get("type") == "turn_start":
                 # Kick off seeding (non-blocking — see _ensure_seeded) so a
                 # session that nobody's browser tab had opened yet (so GET
-                # /events never triggered it) still gets its history merged
+                # no subscription ever triggered it) still gets its history merged
                 # over this turn. Previously this call fetched synchronously
                 # and blocked the driver's outbound send queue (enqueueSend in
                 # driver.mjs) for up to ~46s on a slow first fetch, stalling
@@ -1254,7 +1101,7 @@ class Handler(BaseHTTPRequestHandler):
                 # (delivered to open tabs as "history-batch"). `backend` is
                 # required (not optional) precisely because this is the FIRST
                 # time this session may ever be seen by this process — there's
-                # no prior /events call to have already resolved it from.
+                # no prior subscription to have already resolved it from.
                 _ensure_seeded(session_id, payload.get("backend"))
             if payload.get("type") in GAUGE_STATUS_TYPES:
                 s = _get_session(session_id)
@@ -1282,13 +1129,18 @@ class Handler(BaseHTTPRequestHandler):
         # new endpoint, no polling, no reverse connection. The driver needs it
         # because it otherwise has no idea whether anyone is listening — it
         # can park a permission request forever with every tab closed.
-        # `clients` counts this session's own /events subscribers; `viewers`
+        # `clients` counts the tabs subscribed to THIS session; `viewers`
         # counts every connected tab anywhere, which is the right gate for
         # "is a human reachable at all", since a user can navigate to any
         # session to answer.
+        #
+        # One socket per tab means `viewers` is now simply the number of open
+        # tabs. It used to double-count: a tab held a per-session stream AND
+        # a meta stream, so two connections were summed as two viewers, and
+        # the driver's "is anyone there" gate was reading twice the truth.
         with sessions_lock:
-            session_clients = len(sessions.get(session_id, {}).get("clients", [])) if session_id else 0
-            total_viewers = sum(len(s["clients"]) for s in sessions.values()) + len(meta_clients)
+            session_clients = sum(1 for c in ws_clients if session_id and session_id in c.subs)
+            total_viewers = len(ws_clients)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_cors()

@@ -1,17 +1,15 @@
-// Unit tests for the viewer's stream transport — the browser half of the
-// WebSocket migration.
+// Unit tests for the viewer's live channel — the browser half of the socket.
 //
-// THE FAILURE THIS GUARDS. The per-event handlers used to be attached to an
-// EventSource that was thrown away and rebuilt on every reconnect, so
-// re-attaching them each time was harmless. They now attach to a bus that
-// outlives every connection. Bind them per-connect and nothing breaks until
-// the first dropped connection, after which every message is applied twice —
-// a duplicate bubble, a doubled token stream, and no error anywhere.
+// THE FAILURE THIS GUARDS. Handlers attach to a bus that outlives every
+// connection, and the socket is replaced on every reconnect. Bind them per
+// connect instead and nothing breaks until the first dropped connection,
+// after which every message is applied twice — a duplicate bubble, a doubled
+// token stream, and no error anywhere.
 //
-// The second thing worth pinning is the fallback. A viewer deployed ahead of
-// its server.py will ask for a WebSocket that nobody answers; if that does
-// not land on SSE by itself, the tab is simply dead, which is exactly the
-// symptom this whole migration exists to remove.
+// The second is the connection ceiling itself. One socket per tab is the
+// whole point; a second long-lived connection creeping back in would
+// reintroduce the six-per-origin limit silently, without failing anything
+// else here. Hence the "nothing but the socket" block.
 //
 // Run: node viewer/websocket.test.mjs
 
@@ -45,25 +43,10 @@ function bodyOf(text, name) {
   throw new Error(`unbalanced braces reading ${name}()`);
 }
 
-// ── Transport selection ──────────────────────────────────────────────────
-{
-  const make = (settings, wsUnavailable) => new Function(
-    "settings", "wsUnavailable", `${bodyOf(html, "transportMode")}; return transportMode;`,
-  )(settings, wsUnavailable);
-
-  check("websocket is the default", make({ transport: "websocket" }, false)() === "websocket");
-  check("the user can choose sse", make({ transport: "sse" }, false)() === "sse");
-  // The page's own experience outranks the preference: a tab that cannot
-  // connect is worse than a tab on the older transport.
-  check("a failed upgrade overrides the preference",
-    make({ transport: "websocket" }, true)() === "sse");
-  check("an unset preference still yields websocket", make({}, false)() === "websocket");
-}
-
 // ── Subscription switching ───────────────────────────────────────────────
-// Switching sessions must become an unsubscribe + subscribe on a socket that
-// stays up. If it reconnected instead, the migration would have bought
-// nothing over SSE for the commonest action in the app.
+// Switching sessions must be an unsubscribe + subscribe on a socket that
+// stays up. Tearing the connection down and rebuilding it would make the
+// commonest action in the app its most expensive one.
 {
   const run = (currentSessionId, wsSubscribedTo, readyState = 1) => {
     const sent = [];
@@ -79,7 +62,8 @@ function bodyOf(text, name) {
   check("a first subscription sends exactly one frame", sent.length === 1, sent);
   check("it subscribes to the current session",
     sent[0].t === "subscribe" && sent[0].session === "sess-A", sent[0]);
-  check("it carries the backend, as the SSE url did", sent[0].backend === "claude-code");
+  // The server needs it to resolve a session it has not seen before.
+  check("it carries the backend", sent[0].backend === "claude-code");
 
   sent = run("sess-B", "sess-A");
   check("switching unsubscribes first", sent[0].t === "unsubscribe" && sent[0].session === "sess-A", sent[0]);
@@ -105,22 +89,13 @@ function bodyOf(text, name) {
     check(`the ${type} handler is on the bus`,
       body.includes(`streamBus.addEventListener('${type}'`));
   }
-  // If any handler were still attached to the EventSource directly it would
-  // simply never fire on the WebSocket transport — a silently half-migrated
-  // viewer, which is worse than one that does not work at all.
-  check("no handler is left attached to the EventSource",
-    !/\bes\.addEventListener\('(message|history|history-batch|status)'/.test(body));
-
-  // Both transports must feed the same bus, or the two paths diverge.
-  const sse = bodyOf(html, "connectSse");
-  check("sse re-dispatches every event type onto the bus",
-    /\['message', 'history', 'history-batch', 'status'\]/.test(sse)
-    && /emitStream\(type, e\.data\)/.test(sse), sse.slice(-200));
-  check("emitStream uses MessageEvent so handlers keep reading e.data",
-    /new MessageEvent\(event, \{ data \}\)/.test(bodyOf(html, "emitStream")));
+  // Nothing may attach to a socket directly: a handler bound to one would
+  // stop firing the first time that socket was replaced.
+  check("no handler is attached to a connection",
+    !/\b(es|ws)\.addEventListener\('(message|history|history-batch|status)'/.test(body));
 }
 
-// ── Connect, fallback and reconnect ──────────────────────────────────────
+// ── Connect and reconnect ───────────────────────────────────────────────
 {
   const body = bodyOf(html, "connectWs");
   check("an already-open socket is reused rather than replaced",
@@ -129,24 +104,24 @@ function bodyOf(text, name) {
     /wsSubscribeCurrent\(\);/.test(body));
   check("a fresh socket forgets what it was subscribed to",
     /wsSubscribedTo = null;/.test(body));
-  // THE ONE THAT MATTERS: never opened once => this server cannot do it.
-  check("a socket that never opened falls back to SSE",
-    /if \(!wsEverOpened\)/.test(body) && /wsUnavailable = true/.test(body)
-    && /connectSse\(\)/.test(body));
-  check("a socket that did open reconnects instead of falling back",
+
+  // EVERY close retries. There is no terminal failure to detect: a server
+  // that is not answering now — restarting, redeploying, not up yet — is one
+  // that may answer in a moment, and a client that gave up would have to be
+  // reloaded by hand to notice it came back.
+  check("every close schedules a reconnect",
     /wsReconnectTimer = setTimeout\(connectWs, wsBackoffMs\)/.test(body));
+  check("nothing gives up permanently",
+    !/wsEverOpened|wsUnavailable|fall ?back/i.test(body), body.slice(0, 160));
   check("reconnect backoff grows", /wsBackoffMs \* 2/.test(body));
   check("and is capped", /WS_BACKOFF_MAX_MS/.test(body));
-  // The constructor itself throws on a malformed URL or a blocked scheme.
-  check("a constructor failure also falls back", /} catch \{\s*wsUnavailable = true/.test(body));
+  check("a successful open resets the backoff", /wsBackoffMs = 1000/.test(body));
 
   check("connect() binds handlers before opening anything",
     /bindStreamHandlers\(\);/.test(bodyOf(html, "connect")));
-  check("connect() routes on the transport",
-    /transportMode\(\) === 'websocket'/.test(bodyOf(html, "connect")));
 
-  // 'subscribed' is the WebSocket's 'open': it arrives after history has
-  // been replayed, so what it gates cannot run against an empty feed.
+  // 'subscribed' is what the per-session setup waits on: it arrives after
+  // the subscription is live, so it cannot fire for a session being left.
   check("the subscribed ack gates the per-session setup",
     /frame\.event === 'subscribed'/.test(body) && /resyncTurnStatus\(\)/.test(body));
   check("meta frames are routed to the shared handler",
@@ -157,17 +132,22 @@ function bodyOf(text, name) {
     /frame\.session !== currentSessionId/.test(body));
 }
 
-// ── The second connection must not be opened on WebSocket ────────────────
-// Halving the per-tab cost is the entire point; opening /events-meta anyway
-// would leave the tab on two connections and quietly undo the migration.
+// ── Nothing but the socket ──────────────────────────────────────────────
+// One transport, one connection per tab. A second long-lived connection
+// creeping back — a second socket, or an EventSource someone reaches for out
+// of habit — would quietly reintroduce the six-per-origin ceiling this exists
+// to escape, and would do it without failing any other test here.
 {
-  const body = bodyOf(html, "startMetaSubscription");
-  check("the meta EventSource is skipped on websocket",
-    /transportMode\(\) === 'websocket'\) return;/.test(body));
-  check("the skip happens before the connection is made",
-    body.indexOf("transportMode()") < body.indexOf("new EventSource"));
-  check("both transports share one meta handler",
-    /onMetaChange\(e\.data\)/.test(html) && /function onMetaChange\(data\)/.test(html));
+  check("the viewer opens no EventSource at all", !/new EventSource/.test(html));
+  check("no transport branch survives",
+    !/transportMode|connectSse|wsUnavailable/.test(html));
+  check("the server serves no /events route", !/path == "\/events/.test(py));
+  check("and keeps no per-session subscriber lists", !/meta_clients|"clients": \[\]/.test(py));
+  // WebSocket is the only thing the viewer opens a long-lived connection on.
+  const sockets = html.match(/new WebSocket\(/g) || [];
+  check("exactly one place opens a socket", sockets.length === 1, sockets.length);
+  check("both channels ride it",
+    /ch === 'meta'/.test(html) && /ch: *"session"|"ch": channel/.test(html + py));
 }
 
 // ── Client and server must agree on the envelope ─────────────────────────
@@ -186,18 +166,13 @@ function bodyOf(text, name) {
     /"subscribed"/.test(py) && /'subscribed'/.test(html));
 }
 
-// ── Settings ─────────────────────────────────────────────────────────────
+// ── No transport setting ────────────────────────────────────────────────
+// A setting with one correct answer is a trap, not a feature: the only
+// alternative it could offer is the ceiling the socket exists to avoid.
 {
-  check("websocket is the shipped default", /transport: 'websocket',/.test(html));
-  check("the transport is selectable in the UI", /id="transport-select"/.test(html));
-  check("the picker offers both transports",
-    /<option value="websocket"/.test(html) && /<option value="sse"/.test(html));
-  // Changing transport while a turn streams would tear down the connection
-  // mid-message; saying "reload" is the only version that cannot half-apply.
-  check("changing it asks for a reload rather than reconnecting live",
-    /Reload to apply\./.test(html));
-  check("the note reports the ACTUAL transport, not the preference",
-    /wsUnavailable && settings\.transport === 'websocket'/.test(bodyOf(html, "refreshTransportNote")));
+  check("no transport picker in the settings panel", !/id="transport-select"/.test(html));
+  check("no stored transport preference", !/transport: 'websocket'|transport: 'sse'/.test(html));
+  check("no Connection settings group", !/settings-group-title">Connection/.test(html));
 }
 
 if (failures.length) {

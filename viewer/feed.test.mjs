@@ -1,0 +1,182 @@
+// Unit tests for the feed's bulk-insertion path.
+//
+// THE BUG THIS GUARDS, measured rather than suspected. insertFeedItem called
+// refreshJumpLatest() after every insert, and refreshJumpLatest reads
+// feed.scrollHeight — which forces the browser to lay the feed out
+// synchronously, right then. History replays insert one bubble at a time, so
+// the largest real session here (6,875 rows, claude-code with full history)
+// performed 6,875 forced layouts over a feed that grew with each one.
+// Quadratic, on the main thread, with nothing painted until it finished.
+//
+// So these tests COUNT LAYOUT READS against a stub feed rather than asserting
+// on the source text. A grep would pass the moment the call moved; only a
+// count can tell you it stopped happening per-item.
+//
+// Run: node viewer/feed.test.mjs
+
+import { readFileSync } from "node:fs";
+
+let pass = 0, fail = 0;
+const failures = [];
+function check(name, cond, detail) {
+  if (cond) { pass++; return; }
+  fail++;
+  failures.push(`${name}${detail !== undefined ? ` — ${JSON.stringify(detail)}` : ""}`);
+}
+
+const html = readFileSync(new URL("./viewer.html", import.meta.url), "utf8");
+
+function bodyOf(text, name) {
+  let i = text.indexOf(`function ${name}(`);
+  if (i < 0) throw new Error(`no longer defines ${name}()`);
+  if (text.slice(i - 6, i) === "async ") i -= 6;
+  let parens = 0, open = -1;
+  for (let k = text.indexOf("(", i); k < text.length; k++) {
+    if (text[k] === "(") parens++;
+    else if (text[k] === ")" && --parens === 0) { open = text.indexOf("{", k); break; }
+  }
+  let depth = 0;
+  for (let k = open; k < text.length; k++) {
+    if (text[k] === "{") depth++;
+    else if (text[k] === "}" && --depth === 0) return text.slice(i, k + 1);
+  }
+  throw new Error(`unbalanced braces reading ${name}()`);
+}
+
+// A feed that reports how often anything forced layout. scrollHeight and
+// clientHeight are the two reads that do it; both are counted so moving from
+// one to the other cannot sneak past.
+function makeHarness() {
+  const stats = { layoutReads: 0, children: [] };
+  const feed = {
+    get scrollHeight() { stats.layoutReads++; return 5000; },
+    get clientHeight() { stats.layoutReads++; return 800; },
+    get firstChild() { return stats.children[0] || null; },
+    insertBefore(node, ref) {
+      const at = ref ? stats.children.indexOf(ref) : stats.children.length;
+      stats.children.splice(at < 0 ? stats.children.length : at, 0, node);
+      return node;
+    },
+    appendChild(node) { stats.children.push(node); return node; },
+  };
+  // The jump bar is itself a feed item (settleFeedChrome re-asserts it at
+  // the top), so it shows up in children and is filtered out of the
+  // assertions below rather than pretended away.
+  const jumpLatest = { id: "__jump", classList: { toggle() {} } };
+
+  // The four functions are mutually recursive by name, so they are evaluated
+  // together in one scope rather than extracted individually.
+  const src = [
+    bodyOf(html, "withFeedBatch"),
+    bodyOf(html, "settleFeedChrome"),
+    bodyOf(html, "insertFeedItem"),
+    bodyOf(html, "refreshJumpLatest"),
+  ].join("\n");
+  const api = new Function(
+    "feed", "jumpLatest", "JUMP_LATEST_MIN_SCREENS",
+    `let feedBatchDepth = 0;\n${src}\nreturn { withFeedBatch, insertFeedItem, settleFeedChrome };`,
+  )(feed, jumpLatest, 1.2);
+  stats.ids = () => stats.children.filter((c) => c.id !== "__jump").map((c) => c.id);
+  stats.count = () => stats.children.filter((c) => c.id !== "__jump").length;
+  return { api, stats };
+}
+
+// ── A single live message still settles immediately ──────────────────────
+// The common case must not regress: one arriving bubble should update the
+// jump bar now, not at some later flush that may never come.
+{
+  const { api, stats } = makeHarness();
+  api.insertFeedItem({ id: "a" }, false);
+  check("one insert outside a batch settles the chrome", stats.layoutReads > 0);
+  check("and does so once, not repeatedly", stats.layoutReads <= 2, stats.layoutReads);
+}
+
+// ── THE FIX: a batch costs a constant number of layouts ──────────────────
+{
+  for (const n of [10, 500, 5000]) {
+    const { api, stats } = makeHarness();
+    api.withFeedBatch(() => {
+      for (let i = 0; i < n; i++) api.insertFeedItem({ id: `m${i}` }, true);
+    });
+    // Two reads per settle (scrollHeight and clientHeight in one comparison),
+    // once for the whole batch.
+    check(`${n} inserts force a constant number of layouts`,
+      stats.layoutReads <= 2, { n, reads: stats.layoutReads });
+    check(`${n} inserts all land in the feed`, stats.count() === n, stats.count());
+  }
+
+  // The property stated as a property: layout cost must not scale with the
+  // batch. Before the fix this ratio was 1:1.
+  const small = makeHarness(); const large = makeHarness();
+  small.api.withFeedBatch(() => { for (let i = 0; i < 10; i++) small.api.insertFeedItem({}, true); });
+  large.api.withFeedBatch(() => { for (let i = 0; i < 4000; i++) large.api.insertFeedItem({}, true); });
+  check("a 400x larger batch costs no more layouts",
+    large.stats.layoutReads === small.stats.layoutReads,
+    { small: small.stats.layoutReads, large: large.stats.layoutReads });
+}
+
+// ── Ordering is unchanged ────────────────────────────────────────────────
+// Deferring the chrome must not change where bubbles land. A history batch
+// is applied newest-first with insertTop, which is what puts it in
+// chronological order; getting this wrong would reverse the transcript.
+{
+  const { api, stats } = makeHarness();
+  const batch = ["oldest", "middle", "newest"];
+  api.withFeedBatch(() => {
+    for (let i = batch.length - 1; i >= 0; i--) api.insertFeedItem({ id: batch[i] }, true);
+  });
+  check("a front-inserted batch ends up in chronological order",
+    stats.ids().join(",") === "oldest,middle,newest", stats.ids());
+}
+{
+  const { api, stats } = makeHarness();
+  api.insertFeedItem({ id: "first" }, false);
+  api.insertFeedItem({ id: "second" }, false);
+  check("appends still append", stats.ids().join(",") === "first,second", stats.ids());
+  check("the jump bar is re-asserted at the top of the feed",
+    stats.children[0].id === "__jump", stats.children.map((c) => c.id));
+}
+
+// ── Reentrancy ───────────────────────────────────────────────────────────
+// A batch may contain something that batches again; the inner one must not
+// flush early, or the outer batch pays for a layout it was avoiding.
+{
+  const { api, stats } = makeHarness();
+  api.withFeedBatch(() => {
+    api.insertFeedItem({}, true);
+    api.withFeedBatch(() => {
+      for (let i = 0; i < 50; i++) api.insertFeedItem({}, true);
+    });
+    check("the inner batch does not flush", stats.layoutReads === 0, stats.layoutReads);
+    api.insertFeedItem({}, true);
+  });
+  check("only the outermost batch settles", stats.layoutReads <= 2, stats.layoutReads);
+}
+
+// A throw inside a batch must still settle, or the jump bar is left stale
+// and — worse — the depth counter never returns to zero, silently disabling
+// the chrome for the rest of the page's life.
+{
+  const { api, stats } = makeHarness();
+  try {
+    api.withFeedBatch(() => { api.insertFeedItem({}, true); throw new Error("boom"); });
+  } catch { /* expected */ }
+  check("a batch that throws still settles", stats.layoutReads > 0);
+  api.insertFeedItem({}, false);
+  check("and the depth counter is not left stuck", stats.layoutReads > 2, stats.layoutReads);
+}
+
+// ── The caller that matters ──────────────────────────────────────────────
+{
+  const handlers = html.slice(html.indexOf("streamBus.addEventListener('history-batch'"));
+  check("the history replay runs inside a batch",
+    /withFeedBatch\(\(\) => \{[\s\S]{0,200}applyHistoryEntry/.test(handlers.slice(0, 400)),
+    handlers.slice(0, 200));
+}
+
+if (failures.length) {
+  console.error("FAILURES:");
+  for (const f of failures) console.error(`  ✗ ${f}`);
+}
+console.log(`feed bulk insertion: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

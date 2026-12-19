@@ -2498,15 +2498,49 @@ function renderPlanUsage() {
 // Feed placement helper: a late-seeded history batch (see the 'history-batch'
 // SSE handler) is OLDER than everything already in the feed, so its bubbles go
 // at the TOP via insertTop; everything else appends.
-function insertFeedItem(wrap, insertTop) {
-  if (insertTop) feed.insertBefore(wrap, feed.firstChild);
-  else feed.appendChild(wrap);
+// Bulk insertion. Everything inside runs with the per-insert feed chrome
+// suspended, and it is reconciled once on the way out.
+//
+// THE BUG THIS EXISTS FOR, and it is the whole reason long sessions felt
+// slow. insertFeedItem used to call refreshJumpLatest() after EVERY insert,
+// and that reads feed.scrollHeight — which forces the browser to lay out the
+// feed synchronously, there and then. Replaying history inserts one bubble at
+// a time, so a 6,875-row transcript (claude-code, full history, measured) did
+// 6,875 forced layouts over a feed that grew with each one. Quadratic, on the
+// main thread, with nothing on screen until it finished.
+//
+// Reentrant by depth rather than a boolean: a batch can legitimately contain
+// something that batches again, and the inner one must not flush early.
+let feedBatchDepth = 0;
+
+function withFeedBatch(fn) {
+  feedBatchDepth++;
+  try {
+    return fn();
+  } finally {
+    feedBatchDepth--;
+    if (feedBatchDepth === 0) settleFeedChrome();
+  }
+}
+
+// The two things insertFeedItem would otherwise do per insert. Both are
+// idempotent and neither depends on how many items arrived, which is exactly
+// why doing them once per batch is not an approximation.
+function settleFeedChrome() {
   // The jump bar is a feed item, not an overlay, so a front-inserting
   // history batch would otherwise shove it into the middle of the
   // transcript. Re-assert it rather than special-casing the insert, which
   // would mean reasoning about the batch's own ordering.
   if (jumpLatest && feed.firstChild !== jumpLatest) feed.insertBefore(jumpLatest, feed.firstChild);
   refreshJumpLatest();
+}
+
+function insertFeedItem(wrap, insertTop) {
+  if (insertTop) feed.insertBefore(wrap, feed.firstChild);
+  else feed.appendChild(wrap);
+  // Deferred inside a batch: see withFeedBatch. A single live message still
+  // settles immediately, which is the common case and costs one layout.
+  if (!feedBatchDepth) settleFeedChrome();
 }
 
 // Shared body behind both history replay paths: the per-entry 'history' events
@@ -3411,7 +3445,9 @@ function bindStreamHandlers() {
   // the batch, leaving the newest past message at the very top.
   streamBus.addEventListener('history-batch', e => {
     const batch = JSON.parse(e.data);
-    for (let i = batch.length - 1; i >= 0; i--) applyHistoryEntry(batch[i], true);
+    withFeedBatch(() => {
+      for (let i = batch.length - 1; i >= 0; i--) applyHistoryEntry(batch[i], true);
+    });
   });
 
   // Ephemeral turn-in-flight signal from driver.mjs (not part of message_log

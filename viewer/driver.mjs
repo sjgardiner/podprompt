@@ -4179,53 +4179,20 @@ const preSeeds = new Map(); // sessionId -> { model?, mode?, autoApprove?, boots
 // LAST_BACKEND_FILE/SESSION_HOSTS_FILE below.
 const MODEL_PICKS_FILE = nodePath.join(PODPROMPT_STATE_DIR, "viewer-model-picks.json");
 
-// Drop entries that name no model.
-//
-// THE BUG THIS REPAIRS, and it was found on disk: seven sessions here had an
-// EMPTY STRING recorded as their pick. An empty pick is not "no preference"
-// in any useful sense — it destroys the real one, which sends the session
-// down the derive-it-from-the-transcript path, which is how a model the user
-// had explicitly chosen came back after a restart as "(unavailable)".
-//
-// Separated from the file read so the rule is testable without a filesystem.
-function cleanModelPicks(raw) {
-  if (!raw || typeof raw !== "object") return {};
-  const out = {};
-  for (const [sessionId, model] of Object.entries(raw)) {
-    if (typeof model === "string" && model.trim()) out[sessionId] = model;
-  }
-  return out;
-}
-
 function loadPersistedModelPicks() {
-  let raw;
   try {
-    raw = JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
+    return JSON.parse(readFileSync(MODEL_PICKS_FILE, "utf8"));
   } catch {
     return {}; // missing or corrupt — start fresh rather than fail startup over this
   }
-  const clean = cleanModelPicks(raw);
-  // Rewrite when anything was dropped, so a file corrupted by the old
-  // behaviour heals itself at the next start instead of being re-read and
-  // re-ignored forever.
-  const dropped = Object.keys(raw || {}).length - Object.keys(clean).length;
-  if (dropped > 0) {
-    try {
-      writeFileSync(`${MODEL_PICKS_FILE}.tmp`, JSON.stringify(clean));
-      renameSync(`${MODEL_PICKS_FILE}.tmp`, MODEL_PICKS_FILE);
-      console.log(`[driver] dropped ${dropped} empty model pick(s); those sessions`
-        + " will derive their model from their transcript again");
-    } catch (e) {
-      console.error("[driver] failed to prune empty model picks:", e.message);
-    }
-  }
-  return clean;
 }
 
 function persistModelPick(sessionId, model) {
-  // Refused rather than recorded. The caller is the one place a pick enters
-  // durable storage, so this is the last point at which an empty value can
-  // be stopped from outliving the process that produced it.
+  // The write side is where correctness is enforced, and it is the ONLY
+  // place that needs to be: a reader that has to repair what it finds is an
+  // apology for a writer that was allowed to be wrong. A pick is always one
+  // of the ids the picker itself offered, so a blank is a bug upstream and
+  // is refused rather than recorded.
   if (typeof model !== "string" || !model.trim()) {
     console.error(`[driver] refusing to record an empty model pick for ${sessionId}`);
     return;
@@ -5751,15 +5718,19 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (models) {
-      // An explicit in-run picker choice always wins over the derived value.
+      // THE ONLY THING THAT PINS A SESSION TO A MODEL: the id the user
+      // picked, recorded verbatim. It came from `available` when it was
+      // chosen, so comparing it back against `available` is an exact string
+      // match and nothing else — no aliases to resolve, no transcript to
+      // consult, nothing to reconstruct. A session with no recorded pick is
+      // not pinned at all, and takes whatever default the backend reports.
+      //
       // Check preSeeds as well as state.model: a pick made while viewing a
       // resumed session that hasn't had a prompt run through THIS driver
-      // process yet (exactly the "model unavailable" scenario this exists
-      // for) has no `state` to land on — /set-model parks it in preSeeds
-      // instead (see getSessionState()/ /set-model) — and without this
-      // fallback that pick would silently revert to the old unconfirmed
-      // value on the very next poll, flipping back to "unavailable" and
-      // re-disabling the textarea underneath whatever the user was
+      // process yet has no `state` to land on — /set-model parks it in
+      // preSeeds instead (see getSessionState()/ /set-model) — and without
+      // this fallback that pick would silently revert on the very next poll
+      // and re-disable the textarea underneath whatever the user was
       // mid-typing.
       const pendingModel = state?.model || preSeeds.get(sessionId)?.model || null;
       if (pendingModel) {

@@ -617,119 +617,26 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
     return planUsagePromise;
   }
 
-  // ── Per-session "which model did this session actually use" ─────────────
-  // listModels(sessionId) derives the picker's pre-selected value from the
-  // session's own transcript (the last assistant entry's resolved
-  // `message.model`), reverse-mapped to a picker alias via knownModels'
-  // `resolvedModel` field, rather than falling back to a global default.
-  // Claude Code genuinely restores a session's last-used model on resume, but
-  // that restoration is only observable live through the system/init message
-  // — which doesn't arrive until a real turn runs in resume mode — so the
-  // on-disk transcript is the only cheap, turn-free source. Values are cached
-  // per session and dropped whenever that session completes a turn, since
-  // only a real turn can change the answer. (getSessionMessages() on even a
-  // multi-MB transcript resolves in ~70ms here — the 9MB session in this
-  // environment included — so a fresh look on a cache miss is not meaningfully
-  // expensive; the cache just avoids re-reading it on every /models poll.)
-  const derivedModelCache = new Map(); // sessionId -> resolved model id (string) | null
-
-  // Last assistant entry backward until one carries a usable string
-  // `message.model`. Subagent/internal entries can interleave, and some
-  // entries carry a non-string placeholder, so scan rather than assume the
-  // final entry.
-  function lastAssistantModel(rawMessages) {
-    for (let i = (rawMessages || []).length - 1; i >= 0; i--) {
-      const entry = rawMessages[i];
-      if (entry?.type !== "assistant") continue;
-      const m = entry.message?.model;
-      if (typeof m === "string" && m.length > 0) return m;
-    }
-    return null;
-  }
-
-  // Reverse-map a resolved model id (e.g. "claude-haiku-4-5-20251001") back to
-  // the picker alias (`haiku`). Ambiguity is real, not hypothetical: `default`
-  // and `sonnet` both resolve to the same underlying model, so on a tie we
-  // deliberately prefer `default`. If no alias resolves (e.g. a removed/renamed
-  // model, or a model only reachable through a gateway this process isn't
-  // talking to), fall back to the raw resolved id — listModels() then reports
-  // it as not present in `available`, which is exactly what the frontend needs
-  // to render its "model unavailable" state.
-  // THE BUG THESE EXIST FOR, found live on a real session. A transcript
-  // records the model it ran as `claude-opus-5`. The lineup the SDK reports
-  // calls the same thing `claude-opus-5[1m]`:
+  // ── Which model is this session on? ──────────────────────────────────
+  // IT IS WHATEVER THE USER PICKED, recorded verbatim by driver.mjs at the
+  // moment they picked it. That is the whole mechanism. There is deliberately
+  // nothing here that reads a transcript to work it out.
   //
-  //   value="default"              resolvedModel="claude-opus-5[1m]"
-  //   value="opus[1m]"             resolvedModel="claude-opus-5[1m]"
-  //   value="claude-fable-5-1[1m]" resolvedModel="claude-fable-5-1"
-  //   value="sonnet"               resolvedModel="claude-sonnet-5"
+  // There used to be: a derivation that took the last assistant message's
+  // resolved `message.model` and reverse-mapped it to a picker alias. It
+  // cannot be made correct, because the mapping has no inverse — `default`
+  // and `opus[1m]` both resolve to `claude-opus-5[1m]`, so the "which alias
+  // did they mean" question has no answer, and the code's `default`-wins
+  // tie-break was an admission of exactly that. It also compared
+  // `claude-opus-5` against `claude-opus-5[1m]` with `===`, so it quietly
+  // failed for Opus while working for Sonnet, Haiku and Fable, and fed the
+  // unmatched string to the picker, which rendered "⚠ claude-opus-5
+  // (unavailable)" directly above the same model listed as "Default".
   //
-  // An `===` comparison therefore matched Sonnet, Haiku and Fable but never
-  // Opus, and the unmatched id was handed to the picker, which rendered
-  // "⚠ claude-opus-5 (unavailable)" directly above the same model listed as
-  // "Default (recommended)". Note the Fable row: the suffix sits on `value`
-  // there and on `resolvedModel` for Opus, so there is no side of the
-  // comparison that can be trusted to carry it.
-  function baseModelId(id) {
-    return typeof id === "string" ? id.replace(/\[[^\]]*\]$/, "") : id;
-  }
-
-  // Exact first, suffix-insensitive only as a fallback. The order matters:
-  // if the lineup ever offers a model both with and without a context
-  // window as separate entries, an exact match must win over a normalised
-  // one rather than being outvoted by it.
-  function matchingModelAliases(resolved) {
-    if (typeof resolved !== "string" || !resolved) return [];
-    const exact = knownModels.filter((m) => m.resolvedModel === resolved);
-    if (exact.length) return exact;
-    const want = baseModelId(resolved);
-    return knownModels.filter((m) => baseModelId(m.resolvedModel) === want);
-  }
-
-  // `default` wins ties, unchanged. It is sometimes the wrong guess when two
-  // aliases resolve to the same model, but it is stable and unambiguous,
-  // which beats a cleverer rule that is right more often and predictable
-  // never.
-  function preferredAlias(matches) {
-    const preferred = matches.find((m) => m.value === "default");
-    if (preferred) return preferred.value;
-    return matches.length ? matches[0].value : null;
-  }
-
-  // FOR DISPLAY — the model label on a bubble. Falls back to the id itself,
-  // because a bubble labelled with a raw model id is more useful than one
-  // labelled with nothing, and nothing downstream treats it as a claim.
-  function aliasForResolvedModel(resolved) {
-    if (typeof resolved !== "string" || !resolved) return null;
-    return preferredAlias(matchingModelAliases(resolved)) || resolved;
-  }
-
-  // FOR THE PICKER — never the raw id. Whatever this returns becomes a
-  // statement about availability: viewer.html renders an unmatched value as
-  // "⚠ <it> (unavailable)" and blocks the textarea. Returning null says "we
-  // do not know", which leaves the picker usable; returning a string we
-  // could not identify says something false and confident about a model
-  // that may be sitting right there in the list.
-  function pickerAliasForResolvedModel(resolved) {
-    if (typeof resolved !== "string" || !resolved) return null;
-    return preferredAlias(matchingModelAliases(resolved));
-  }
-
-  async function derivedCurrentForSession(sessionId) {
-    if (derivedModelCache.has(sessionId)) return derivedModelCache.get(sessionId);
-    let resolved = null;
-    try {
-      const raw = await getSessionMessages(sessionId, { dir: cwdForSession(sessionId) });
-      resolved = lastAssistantModel(raw);
-    } catch (e) {
-      // Session not reachable / no transcript — no derivation possible; same
-      // treatment as "no session-specific model known": leave current unset so
-      // the caller falls back to its default behavior.
-      console.error(`[claude-code] failed to derive model for session ${sessionId}:`, e.message);
-    }
-    derivedModelCache.set(sessionId, resolved);
-    return resolved;
-  }
+  // Aliases exist for making a REQUEST — `sonnet` is a stable handle over a
+  // model whose version keeps moving, `default` means "whatever this account
+  // is recommended", `[1m]` is a context-window option rather than a model.
+  // They are one-way by design. Nothing here goes the other way.
 
   function summarizeToolInput(toolInput) {
     if (typeof toolInput !== "object" || toolInput === null) {
@@ -938,7 +845,11 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
         if (entry.type === "assistant") {
           // Get model for this assistant message from transcript entry
           const msgModel = entry.message?.model;
-          const model = msgModel ? aliasForResolvedModel(msgModel) : null;
+          // The model that actually ran, verbatim. A bubble labelled
+          // `claude-opus-5` is more honest than one labelled with an
+          // alias the user may never have chosen, and nothing downstream
+          // reads this as anything but a label.
+          const model = msgModel || null;
           // Thinking blocks first (each its own bubble, matching the live
           // stream's per-block broadcast). Without this the browser's
           // in-memory log would re-seed tool/assistant text but silently
@@ -1120,7 +1031,7 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
       // message_start carries the model for everything that follows it.
       if (event.type === "message_start") {
         const m = event.message?.model;
-        if (m) streamingModel = aliasForResolvedModel(m);
+        if (m) streamingModel = m;
         return;
       }
 
@@ -2376,7 +2287,7 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
         if (msg.type === "assistant" && msg.message?.content) {
           // Capture model for this message (msg.model takes precedence, fallback to context_usage)
           const model = msg.model || (msg.context_usage?.model || null);
-          if (model) modelByUuid.set(msg.uuid, aliasForResolvedModel(model));
+          if (model) modelByUuid.set(msg.uuid, model);
           if (msg.context_usage) {
             broadcastStatus(sessionId, {
               type: "context_usage",
@@ -2498,10 +2409,6 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
       // target a closed control channel.
       state.liveQuery = null;
       state.turnInFlight = false;
-      // A completed turn may have run on a different model (state.model) than
-      // the session's previous one — drop the cached derivation so the next
-      // listModels() re-reads the transcript's new last assistant entry.
-      derivedModelCache.delete(sessionId);
       // turn_end is deliberately NOT broadcast here — driver.mjs's runTurn
       // wrapper emits it once this returns, reading the state.turnOutcome set
       // above so a Stop and a crash reach the browser as distinguishable
@@ -2769,7 +2676,10 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
     // by runTurn's baseOpts on the *next* turn this session runs. setModel
     // itself is therefore a no-op; it exists only so /set-model's backend
     // contract check (`typeof backend.setModel === "function"`) passes.
-    async listModels(sessionId) {
+    // No sessionId: which model a session is on is not this backend's
+    // question any more. The driver overlays the recorded pick; this
+    // reports the lineup and the default, exactly as opencode does.
+    async listModels() {
       // Warm the model list first (single-flight; the throwaway-query warm-up
       // in ensureModelsWarmed() fills knownModels at startup, before any real
       // turn has run — see the comment block by its declaration above). The
@@ -2781,22 +2691,13 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
         label: m.displayName,
         description: m.description,
       }));
-      // Derive this session's own last-used model (see the comment block by
-      // derivedModelCache) and reverse-map it to a picker alias. This is the
-      // session-specific `current` that replaces the old global-default
-      // fallback; driver.mjs's own state.model override still wins on top of
-      // this (see its /models route), so an explicit in-run picker choice
-      // always takes precedence. currentConfirmed tells the frontend whether
-      // the derived value is actually selectable right now — false means "this
-      // session's model isn't in the currently-known lineup", the signal for
-      // its "model unavailable" state.
-      const derivedResolved = sessionId ? await derivedCurrentForSession(sessionId) : null;
-      // The PICKER variant: an unidentifiable model must leave `current`
-      // null rather than become a confident "(unavailable)" verdict about a
-      // string this code could not place. See pickerAliasForResolvedModel.
-      const current = pickerAliasForResolvedModel(derivedResolved);
-      const currentConfirmed = !!current && available.some((m) => m.id === current);
-      return { available, current, currentConfirmed };
+      // What this backend uses when nobody has chosen — the same question
+      // the opencode backend answers with /api/model/default. A session
+      // the user HAS chosen for is not decided here at all: driver.mjs
+      // overlays the recorded pick, which is the only thing that pins a
+      // session to a model.
+      const current = knownModels.some((m) => m.value === "default") ? "default" : null;
+      return { available, current, currentConfirmed: !!current };
     },
 
     async setModel() {},

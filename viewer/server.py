@@ -247,6 +247,199 @@ def _driver_get(path, timeout=15):
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return resp.read()
 
+# ── WebSocket transport ─────────────────────────────────────────────────────
+# WHY THIS EXISTS, and it is not "websockets are nicer".
+#
+# Browsers cap simultaneous HTTP/1.1 connections at SIX PER ORIGIN, and an
+# EventSource holds its slot for as long as the tab lives. Each tab held two
+# (/events and /events-meta), so THREE TABS consumed the entire origin budget
+# — and the budget is shared with ordinary fetches, so at that point the
+# session-list polls and /session-history calls queued behind streams that
+# never complete. The symptom was a tab stuck on "connecting…" forever while
+# the server was perfectly healthy and happily served a seventh connection to
+# curl. Measured, not theorised: six ESTABLISHED sockets, exactly the cap.
+#
+# WebSocket connections do not come out of that pool at all. Chrome allows
+# ~255 per host and Firefox ~200, so tab count stops being an architectural
+# concern rather than being rationed by a smaller number. One connection per
+# tab now carries BOTH the per-session stream and the global one, with
+# subscribe/unsubscribe replacing the session id in the URL.
+#
+# THE DOWNSIDES, because they are real and the next person deserves them:
+#
+#   * This is hand-rolled framing. The protocol subset below is small, but
+#     masking, fragmentation and the 126/127 length forms are a genuinely new
+#     class of bug for this file, which until now only ever wrote text. The
+#     codec is kept PURE and separately tested (websocket_test.py) precisely
+#     because that is the part most likely to be subtly wrong.
+#   * CORS DOES NOT APPLY TO WEBSOCKETS. Any page on the internet may open
+#     one to this port; the browser will not stop it. The handshake does
+#     carry Origin, so guard() — which already runs first in do_GET and so
+#     covers this route for free — stops being defence in depth and becomes
+#     the only thing between a hostile page and every transcript here.
+#   * No automatic reconnect and no Last-Event-ID. EventSource gave both for
+#     free; the client now owns reconnect, backoff and re-subscription. It
+#     reseeds from /session-history, which it already did, so nothing is
+#     lost — but it is code that used to be the browser's problem.
+#   * Still a thread per connection (plus a writer thread), exactly as the
+#     SSE path was. The connection ceiling moved; the server's own cost per
+#     connection did not.
+#   * Harder to poke by hand. `curl -N /events` printed a readable stream;
+#     the equivalent here needs a client that speaks frames.
+#
+# SSE REMAINS, and is not deprecated by this comment: /events and
+# /events-meta are untouched, and the viewer falls back to them when the
+# upgrade fails. Deleting them is a separate decision from adding this.
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# A browser tab sends subscribe/unsubscribe and nothing else, so anything
+# approaching this size is a bug or an attack rather than traffic.
+WS_MAX_MESSAGE = 1 << 20
+# Bounded on purpose. An unbounded queue turns a wedged tab into unbounded
+# memory growth in this process; hitting the bound drops the connection
+# instead, and the client reconnects and reseeds through a path that already
+# exists and is already exercised.
+WS_SEND_QUEUE = 512
+
+
+class WSProtocolError(Exception):
+    """A frame this server will not process. Always fatal to the connection."""
+
+
+def ws_accept_key(client_key: str) -> str:
+    """The handshake's one piece of arithmetic (RFC 6455 §4.2.2)."""
+    import base64
+    import hashlib
+    return base64.b64encode(
+        hashlib.sha1((client_key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    """One unfragmented server→client frame. Server frames are never masked."""
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x80 | opcode, n])
+    elif n < (1 << 16):
+        header = bytes([0x80 | opcode, 126]) + n.to_bytes(2, "big")
+    else:
+        header = bytes([0x80 | opcode, 127]) + n.to_bytes(8, "big")
+    return header + payload
+
+
+def ws_parse(buf: bytes):
+    """Pull one frame off the front of `buf`.
+
+    Returns ((fin, opcode, payload, masked), rest), or (None, buf) when more
+    bytes are needed. PURE — no socket, no state — which is what makes the
+    boundary cases (a length of exactly 125/126/65535, a frame split across
+    two reads, a mask key arriving separately from its payload) testable
+    without a network.
+    """
+    if len(buf) < 2:
+        return None, buf
+    b0, b1 = buf[0], buf[1]
+    if b0 & 0x70:
+        # RSV1-3 set with no extension negotiated. RFC 6455 §5.2 says fail.
+        raise WSProtocolError("reserved bits set")
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    off = 2
+    if length == 126:
+        if len(buf) < off + 2:
+            return None, buf
+        length = int.from_bytes(buf[off:off + 2], "big")
+        off += 2
+    elif length == 127:
+        if len(buf) < off + 8:
+            return None, buf
+        length = int.from_bytes(buf[off:off + 8], "big")
+        off += 8
+    # Checked BEFORE waiting for the bytes: a hostile 2^63 length must be
+    # refused on the header alone, never by trying to buffer it.
+    if length > WS_MAX_MESSAGE:
+        raise WSProtocolError(f"frame of {length} bytes exceeds the {WS_MAX_MESSAGE} byte cap")
+    if masked:
+        if len(buf) < off + 4:
+            return None, buf
+        mask = buf[off:off + 4]
+        off += 4
+    if len(buf) < off + length:
+        return None, buf
+    payload = buf[off:off + length]
+    if masked:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return (fin, opcode, payload, masked), buf[off + length:]
+
+
+class WSConn:
+    """One browser tab's connection, and the sessions it is watching."""
+
+    def __init__(self):
+        self.q: Queue = Queue(maxsize=WS_SEND_QUEUE)
+        self.subs: set[str] = set()
+        self.alive = True
+
+    def send(self, opcode: int, payload: bytes) -> bool:
+        """Queue a frame. False means this connection is finished — either it
+        already died or it has fallen far enough behind to be dropped."""
+        if not self.alive:
+            return False
+        try:
+            self.q.put_nowait((opcode, payload))
+            return True
+        except Exception:
+            self.alive = False
+            return False
+
+    def send_event(self, channel: str, event: str, data: str, session: str | None = None) -> bool:
+        """The wire envelope.
+
+        It deliberately carries the SAME (event, data) pair the SSE path
+        sends, with `data` left as the JSON *string* rather than a parsed
+        object. That is not laziness: it lets the browser reuse its existing
+        per-event handlers verbatim across both transports, so the migration
+        cannot change how a single message is interpreted.
+        """
+        return self.send(0x1, json.dumps(
+            {"ch": channel, "event": event, "session": session, "data": data}).encode())
+
+
+ws_clients: list[WSConn] = []
+
+
+def _ws_drop(dead: list[WSConn]):
+    if not dead:
+        return
+    with sessions_lock:
+        for c in dead:
+            c.alive = False
+            if c in ws_clients:
+                ws_clients.remove(c)
+
+
+def ws_broadcast_session(session_id: str, event: str, data: str):
+    """Fan a per-session event out to the tabs subscribed to that session."""
+    dead = []
+    with sessions_lock:
+        targets = [c for c in ws_clients if session_id in c.subs]
+    for c in targets:
+        if not c.send_event("session", event, data, session_id):
+            dead.append(c)
+    _ws_drop(dead)
+
+
+def ws_broadcast_meta(data: str):
+    """The global channel — every connection gets it, no subscription."""
+    dead = []
+    with sessions_lock:
+        targets = list(ws_clients)
+    for c in targets:
+        if not c.send_event("meta", "change", data):
+            dead.append(c)
+    _ws_drop(dead)
+
+
 # ── Per-session shared state ────────────────────────────────────────────────────
 # sessionId -> {"log": [...], "seeded": bool, "seeding": bool, "retry_scheduled": bool,
 #               "history_ids": set, "clients": [Queue, ...], "last_status": {type: payload}}
@@ -284,6 +477,11 @@ def broadcast_to(session_id: str, event: str, data: str):
                 dead.append(q)
         for q in dead:
             s["clients"].remove(q)
+    # The same event, to whatever tabs are on the WebSocket transport.
+    # OUTSIDE the lock above, deliberately: sessions_lock is a plain Lock and
+    # ws_broadcast_session takes it for itself, so calling it from inside
+    # would deadlock the first message this server ever sent.
+    ws_broadcast_session(session_id, event, data)
 
 
 # ── Cross-session "something changed" notifications ─────────────────────────
@@ -315,7 +513,8 @@ def broadcast_meta(session_id: str, kind: str, detail: str | None = None, ref: s
     # message id); without it two approvals raised seconds apart look like one
     # repeated event and the second — which the turn is blocked on — would be
     # silently deduplicated away by the client.
-    payload = f"event: change\ndata: {json.dumps({'sessionId': session_id, 'kind': kind, 'detail': detail, 'ref': ref})}\n\n"
+    data = json.dumps({'sessionId': session_id, 'kind': kind, 'detail': detail, 'ref': ref})
+    payload = f"event: change\ndata: {data}\n\n"
     dead = []
     with sessions_lock:
         for q in meta_clients:
@@ -325,6 +524,9 @@ def broadcast_meta(session_id: str, kind: str, detail: str | None = None, ref: s
                 dead.append(q)
         for q in dead:
             meta_clients.remove(q)
+    # Same event to the WebSocket tabs. See broadcast_to for why this is
+    # outside the lock.
+    ws_broadcast_meta(data)
 
 
 def _emit(session_id: str, event: str, entry: dict):
@@ -594,6 +796,175 @@ class Handler(BaseHTTPRequestHandler):
         self.send_cors()
         self.end_headers()
 
+    # ── WebSocket connection ────────────────────────────────────────────
+    # Two threads per connection, and the split is the whole concurrency
+    # design: this handler thread READS (a blocking read is the only way to
+    # notice a client that went away), while a writer thread owns every byte
+    # going out. One writer per socket is not an optimisation — two threads
+    # writing frames to one socket interleave them, and an interleaved frame
+    # stream cannot be resynchronised by the peer. It is a corruption that
+    # looks like a hang.
+    def _serve_ws(self):
+        conn = WSConn()
+        with sessions_lock:
+            ws_clients.append(conn)
+
+        def writer():
+            try:
+                while conn.alive:
+                    try:
+                        opcode, payload = conn.q.get(timeout=20)
+                    except Empty:
+                        # Nothing to say, so prove the socket still works.
+                        # Without this a dead peer is never noticed, because
+                        # the reader is blocked and a TCP socket with no
+                        # traffic has nothing to fail on.
+                        opcode, payload = 0x9, b""
+                    self.wfile.write(ws_frame(payload, opcode))
+                    self.wfile.flush()
+                    if opcode == 0x8:
+                        break
+            except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+                pass
+            finally:
+                conn.alive = False
+
+        writer_thread = threading.Thread(target=writer, daemon=True)
+        writer_thread.start()
+
+        # A read timeout is what lets the reader notice that the WRITER has
+        # given up on a dead peer; without it this thread blocks forever on a
+        # socket nobody is reading, and the connection leaks a thread apiece.
+        try:
+            self.connection.settimeout(30)
+        except OSError:
+            pass
+
+        buf = b""
+        fragments: list[bytes] = []
+        frag_opcode = None
+        try:
+            while conn.alive:
+                try:
+                    chunk = self.rfile.read1(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while conn.alive:
+                    frame, buf = ws_parse(buf)
+                    if frame is None:
+                        break
+                    fin, opcode, payload, masked = frame
+                    # RFC 6455 §5.1: every client→server frame must be
+                    # masked. An unmasked one is either a broken client or
+                    # something that is not a browser at all.
+                    if not masked:
+                        raise WSProtocolError("client frame was not masked")
+                    if opcode >= 0x8:
+                        # Control frames: never fragmented, never large.
+                        if not fin or len(payload) > 125:
+                            raise WSProtocolError("malformed control frame")
+                        if opcode == 0x8:          # close
+                            conn.send(0x8, payload[:2])
+                            conn.alive = False
+                            break
+                        if opcode == 0x9:          # ping
+                            conn.send(0xA, payload)
+                        continue                   # 0xA pong: liveness only
+                    if opcode == 0x0:              # continuation
+                        if frag_opcode is None:
+                            raise WSProtocolError("continuation with nothing to continue")
+                        fragments.append(payload)
+                    else:
+                        if frag_opcode is not None:
+                            raise WSProtocolError("new data frame inside a fragmented message")
+                        frag_opcode = opcode
+                        fragments = [payload]
+                    if sum(len(p) for p in fragments) > WS_MAX_MESSAGE:
+                        raise WSProtocolError("fragmented message exceeds the size cap")
+                    if not fin:
+                        continue
+                    message = b"".join(fragments)
+                    # The MESSAGE's type is the first frame's opcode, not this
+                    # frame's — a continuation carries 0x0 and would otherwise
+                    # make every fragmented text message look like binary.
+                    message_opcode = frag_opcode
+                    fragments, frag_opcode = [], None
+                    if message_opcode != 0x1:
+                        continue                   # binary: nothing here speaks it
+                    self._ws_command(conn, message)
+        except WSProtocolError as e:
+            print(f"[viewer] websocket protocol error, closing: {e}", flush=True)
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            pass
+        finally:
+            conn.alive = False
+            # Wake the writer so it notices and exits rather than sitting out
+            # its full timeout holding a thread.
+            try:
+                conn.q.put_nowait((0x8, b""))
+            except Exception:
+                pass
+            _ws_drop([conn])
+
+    def _ws_command(self, conn: "WSConn", raw: bytes):
+        """One client command. Unknown commands are ignored on purpose: a
+        newer viewer talking to an older server should degrade, not die."""
+        try:
+            cmd = json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            return
+        kind = cmd.get("t")
+        session_id = cmd.get("session")
+        if kind == "subscribe" and session_id:
+            with sessions_lock:
+                conn.subs.add(session_id)
+            self._ws_seed(conn, session_id, cmd.get("backend"))
+        elif kind == "unsubscribe" and session_id:
+            with sessions_lock:
+                conn.subs.discard(session_id)
+
+    def _ws_seed(self, conn: "WSConn", session_id: str, backend: str | None):
+        """Everything /events replays on connect, to one subscriber.
+
+        Kept deliberately parallel to that handler — including the seed-drain
+        below — because the two transports replaying history differently is
+        exactly the kind of divergence that shows up as "it only happens in
+        one tab" months later.
+        """
+        _ensure_seeded(session_id, backend)
+        s = _get_session(session_id)
+        with sessions_lock:
+            log_snapshot = list(s["log"])
+            status_snapshot = list(s["last_status"].values())
+        if log_snapshot:
+            # One frame rather than SSE's one event per entry. The client
+            # handles both identically; this is simply cheaper for a long
+            # transcript, and no byte of it is on the critical path twice.
+            conn.send_event("session", "history-batch", json.dumps(log_snapshot), session_id)
+        for status_payload in status_snapshot:
+            conn.send_event("session", "status", json.dumps(status_payload), session_id)
+        # Seed-drain, for the window where a background _seed_worker merged
+        # history between the snapshot above and this subscription landing.
+        # See /events for the full explanation of why this is not redundant.
+        with sessions_lock:
+            snapshot_ids = {e.get("id") for e in log_snapshot}
+            late_history = [e for e in s["log"]
+                            if e.get("id") in s["history_ids"] and e.get("id") not in snapshot_ids]
+        if late_history:
+            conn.send_event("session", "history-batch", json.dumps(late_history), session_id)
+        # The client's equivalent of EventSource's 'open'. It means "this
+        # subscription is live and whatever history was ALREADY HERE has
+        # been sent" — not "all history has arrived". A cold session's
+        # transcript is still being fetched by a background _seed_worker at
+        # this point and lands moments later as its own history-batch
+        # broadcast, exactly as it does on the SSE path. Verified against a
+        # real 365-row session: a warm session replays before this ack, a
+        # cold one after it.
+        conn.send_event("session", "subscribed", json.dumps({"session": session_id}), session_id)
+
     def do_GET(self):
         if not self.guard():
             return
@@ -615,6 +986,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(VIEWER_HTML.read_bytes())
+
+        elif path == "/ws":
+            # guard() has already run at the top of do_GET, which is what
+            # makes this route safe — see the WebSocket header comment on why
+            # that matters more here than anywhere else in this file.
+            key = self.headers.get("Sec-WebSocket-Key")
+            version = (self.headers.get("Sec-WebSocket-Version") or "").strip()
+            upgrade = (self.headers.get("Upgrade") or "").lower()
+            if "websocket" not in upgrade or not key or version != "13":
+                # A plain GET here is a human with curl, not a browser.
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain")
+                self.send_cors()
+                self.end_headers()
+                self.wfile.write(b"/ws requires a WebSocket upgrade (version 13)")
+                return
+            # Written by hand rather than through send_response/end_headers:
+            # those append Server and Date, which are harmless, but the
+            # handler must also stop treating this socket as HTTP afterwards.
+            self.close_connection = True
+            self.wfile.write(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + ws_accept_key(key).encode() + b"\r\n\r\n")
+            self.wfile.flush()
+            self._serve_ws()
 
         elif path == "/events":
             if not session_id:

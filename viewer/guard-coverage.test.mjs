@@ -77,6 +77,34 @@ function check(name, cond, detail) {
     routes.size >= 20, { routes: routes.size });
 }
 
+// ── /ws, where the guard stopped being defence in depth ─────────────────────
+//
+// CORS DOES NOT APPLY TO WEBSOCKETS. For every other route here the browser's
+// same-origin policy is a second line behind the guard; for this one there is
+// no second line at all. Any page on the internet may open a socket to this
+// port, and the only thing that refuses it is the Origin check the handshake
+// carries — so the structural property asserted above ("the guard runs before
+// routing") is what keeps every transcript on this machine private, rather
+// than merely tidy.
+{
+  const wsAt = server.indexOf('path == "/ws"');
+  check("server.py routes /ws", wsAt !== -1);
+  const getAt = server.indexOf("def do_GET(self):");
+  check("/ws is matched inside do_GET, after its guard", wsAt > getAt, { wsAt, getAt });
+
+  // The upgrade must be refused unless it really is one. A browser that
+  // follows a link to /ws, or a curl probe, must not be handed a socket.
+  const wsBlock = server.slice(wsAt, wsAt + 2000);
+  check("a non-upgrade request to /ws is rejected",
+    /"websocket" not in upgrade or not key or version != "13"/.test(wsBlock), wsBlock.slice(0, 120));
+
+  // The handshake replies 101 by hand, so it bypasses send_response —
+  // which is exactly why it must sit downstream of the guard rather than
+  // being reachable some other way.
+  check("the 101 is written only after the version check",
+    wsBlock.indexOf("101 Switching Protocols") > wsBlock.indexOf('version != "13"'));
+}
+
 // ── The wildcard is gone ────────────────────────────────────────────────────
 {
   check("driver.mjs sends no wildcard CORS header",

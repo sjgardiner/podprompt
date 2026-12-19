@@ -530,12 +530,91 @@ DRIVER_PORT: int | None = None
 GAUGE_STATUS_TYPES = {"plan_usage", "context_usage", "spend"}
 
 
+# ── Evicting cached transcripts ─────────────────────────────────────────────
+# Every session a tab has ever opened kept its full transcript in this
+# process for as long as it ran. One real session here is 7.5 MB of
+# converted history; across the 113 sessions on this machine that is a
+# few hundred megabytes of resident memory holding conversations nobody is
+# looking at.
+#
+# WHAT MAKES THIS SAFE, and it is the only reason it is: s["log"] is
+# DERIVED, never authoritative. It is rebuilt from the backend's own
+# transcript by _ensure_seeded, which already handles "this session has no
+# log" because that is the state every session starts in. Eviction therefore
+# costs a re-fetch and can never lose anything — which is what lets it be
+# aggressive rather than timid.
+#
+# Budgeted in BYTES rather than session count because sizes here vary by two
+# orders of magnitude: "keep the last 20 sessions" could mean 400 KB or
+# 150 MB, and only one of those is a budget.
+HISTORY_MEMORY_BUDGET = 64 * 1024 * 1024
+# A session nobody has touched for this long is a candidate. The window is
+# not about safety — eviction is safe at any age — but about not paying for
+# a re-fetch of something the user is flipping back and forth between.
+EVICT_MIN_IDLE_SECONDS = 120
+
+
+def sessions_to_evict(snapshot, budget: int, now: float) -> list:
+    """Which sessions to drop, least-recently-touched first.
+
+    `snapshot` is (session_id, bytes, touched, evictable) per session. Pure,
+    so the policy can be tested without standing up a server or forging a
+    hundred megabytes of transcripts.
+    """
+    total = sum(b for _, b, _, _ in snapshot)
+    if total <= budget:
+        return []
+    doomed = []
+    for session_id, size, touched, evictable in sorted(snapshot, key=lambda r: r[2]):
+        if total <= budget:
+            break
+        if not evictable or (now - touched) < EVICT_MIN_IDLE_SECONDS:
+            continue
+        doomed.append(session_id)
+        total -= size
+    return doomed
+
+
+def maybe_evict_sessions():
+    """Called after a seed, which is the only thing that allocates enough to
+    cross the budget. A live message adds bytes a few hundred at a time."""
+    now = time.time()
+    with sessions_lock:
+        watched = set()
+        for c in ws_clients:
+            watched |= c.subs
+        snapshot = [
+            (sid, s.get("bytes", 0), s.get("touched", 0.0),
+             # Never evict a session someone is watching: their tab would be
+             # re-seeded underneath them. Never evict one mid-seed either —
+             # the worker holds this dict by reference and would write its
+             # result into an orphan.
+             sid not in watched and not s.get("seeding"))
+            for sid, s in sessions.items()
+        ]
+        doomed = sessions_to_evict(snapshot, HISTORY_MEMORY_BUDGET, now)
+        for sid in doomed:
+            sessions.pop(sid, None)
+    if doomed:
+        freed = sum(b for sid, b, _, _ in snapshot if sid in set(doomed))
+        print(f"[viewer] evicted {len(doomed)} cached transcript(s), "
+              f"{freed / 1048576:.1f} MB — they re-seed on demand", flush=True)
+
+
+def _note_bytes(s: dict, delta: int):
+    """Caller holds sessions_lock."""
+    s["bytes"] = max(0, s.get("bytes", 0) + delta)
+
+
 def _get_session(session_id: str) -> dict:
     with sessions_lock:
         s = sessions.get(session_id)
         if s is None:
             s = {"log": [], "seeded": False, "seeding": False, "retry_scheduled": False,
-                 "history_ids": set(), "last_status": {}}
+                 "history_ids": set(), "last_status": {},
+                 # For eviction: roughly how much this transcript costs,
+                 # and when anyone last cared about it.
+                 "bytes": 0, "touched": time.time()}
             sessions[session_id] = s
         return s
 
@@ -592,11 +671,15 @@ def _emit(session_id: str, event: str, entry: dict):
         replaced = False
         for i, existing in enumerate(s["log"]):
             if existing.get("id") == entry_id:
+                _note_bytes(s, len(str(entry.get("text", "")))
+                            - len(str(existing.get("text", ""))))
                 s["log"][i] = entry
                 replaced = True
                 break
         if not replaced:
             s["log"].append(entry)
+            _note_bytes(s, len(str(entry.get("text", ""))))
+        s["touched"] = time.time()
     broadcast_to(session_id, event, json.dumps(entry))
 
 
@@ -707,6 +790,8 @@ def _seed_worker(session_id: str, backend: str | None):
         new_entries = [e for e in entries if (e.get("id"), e.get("role"), e.get("text")) not in existing_triples]
         s["log"] = new_entries + s["log"]
         s["history_ids"].update(e.get("id") for e in new_entries)
+        _note_bytes(s, sum(len(str(e.get("text", ""))) for e in new_entries))
+        s["touched"] = time.time()
         s["seeding"] = False
         # An empty result fetched WITHOUT an explicit backend (backend is
         # None — this caller couldn't resolve it, e.g. a connect before the
@@ -742,6 +827,9 @@ def _seed_worker(session_id: str, backend: str | None):
         sealed = s["seeded"]
     if not sealed:
         _schedule_seed_retry(session_id, backend)
+    # A seed is the only thing that allocates enough to cross the budget,
+    # so it is the only place that needs to check.
+    maybe_evict_sessions()
 
 
 def _schedule_seed_retry(session_id: str, backend: str | None):
@@ -1020,6 +1108,8 @@ class Handler(BaseHTTPRequestHandler):
         _ensure_seeded(session_id, backend)
         s = _get_session(session_id)
         with sessions_lock:
+            # Somebody is looking at it: last in line for eviction.
+            s["touched"] = time.time()
             log_snapshot = list(s["log"])
             status_snapshot = list(s["last_status"].values())
         # Sent even when empty: it tells a tab on a brand-new session that

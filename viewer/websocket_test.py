@@ -19,6 +19,7 @@ whatever a caller claims is coming.
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 from queue import Queue
 
@@ -248,6 +249,102 @@ def main():
     check("a numeric string is accepted", S._page_limit("50") == 50)
     check("nonsense falls back to the default",
           S._page_limit("banana") == S.HISTORY_PAGE_DEFAULT)
+
+    # ── Evicting cached transcripts ─────────────────────────────────────
+    # The policy is pure so it can be tested without forging a hundred
+    # megabytes of transcripts. What matters is that it frees enough, in the
+    # right order, and never takes a session out from under a tab.
+    MB = 1024 * 1024
+    now = 1000.0
+    old = now - 10_000          # long idle
+    E = S.EVICT_MIN_IDLE_SECONDS
+
+    under = [("a", 10 * MB, old, True), ("b", 10 * MB, old, True)]
+    check("nothing is evicted under budget",
+          S.sessions_to_evict(under, 64 * MB, now) == [])
+
+    # Least-recently-touched first, and only as many as the budget needs.
+    over = [("new", 30 * MB, now - E - 1, True),
+            ("mid", 30 * MB, now - E - 100, True),
+            ("old", 30 * MB, now - E - 500, True)]
+    doomed = S.sessions_to_evict(over, 64 * MB, now)
+    check("the oldest goes first", doomed == ["old"], doomed)
+    check("and only as much as the budget needs", len(doomed) == 1, doomed)
+
+    doomed = S.sessions_to_evict(over, 20 * MB, now)
+    check("a tighter budget takes more, still oldest-first",
+          doomed == ["old", "mid", "new"], doomed)
+
+    # THE RULE THAT MATTERS: a session someone is watching is never dropped,
+    # however old or large — re-seeding a tab underneath its user is worse
+    # than being over budget.
+    watched = [("watched", 100 * MB, old, False), ("idle", 1 * MB, old, True)]
+    doomed = S.sessions_to_evict(watched, 10 * MB, now)
+    check("a watched session is never evicted", "watched" not in doomed, doomed)
+    check("even when that leaves the budget blown", doomed == ["idle"], doomed)
+
+    # Recently touched is spared too: the user flipping between two sessions
+    # should not pay for a re-fetch each way.
+    fresh = [("fresh", 50 * MB, now - 1, True), ("stale", 50 * MB, old, True)]
+    doomed = S.sessions_to_evict(fresh, 10 * MB, now)
+    check("a just-touched session is spared", doomed == ["stale"], doomed)
+
+    check("an empty server evicts nothing", S.sessions_to_evict([], 64 * MB, now) == [])
+    # Nothing evictable and over budget is a real state (every session open);
+    # it must return empty rather than loop or throw.
+    check("nothing evictable means nothing evicted",
+          S.sessions_to_evict([("x", 99 * MB, old, False)], 1, now) == [])
+
+    # The policy above is pure; this drives the real thing, including the
+    # byte accounting it decides on. Without a socket, but with the actual
+    # locks, registry and session dicts.
+    if True:
+        S.sessions.clear()
+        S.ws_clients.clear()
+        S._emit("acct", "message", {"type": "message", "id": "x1", "role": "assistant",
+                                    "text": "a" * 100})
+        acct = S.sessions["acct"]
+        check("a message is counted", acct["bytes"] == 100, acct["bytes"])
+        # An upsert must adjust, not double-count: driver.mjs rebroadcasts a
+        # bubble under the same id (a permission card with its answer baked
+        # in), and counting that as new would inflate every such session.
+        S._emit("acct", "message", {"type": "message", "id": "x1", "role": "assistant",
+                                    "text": "a" * 30})
+        check("an upsert adjusts rather than adds", acct["bytes"] == 30, acct["bytes"])
+        S._emit("acct", "message", {"type": "message", "id": "x2", "role": "assistant",
+                                    "text": "b" * 70})
+        check("a second message accumulates", acct["bytes"] == 100, acct["bytes"])
+        check("and the session is marked as touched", acct["touched"] > 0)
+
+        # Now the eviction itself, against a budget it must cross.
+        stale = time.time() - S.EVICT_MIN_IDLE_SECONDS - 60
+        for name, size in (("big-old", 40), ("small-old", 5)):
+            s = S._get_session(name)
+            s["bytes"] = size * 1024 * 1024
+            s["touched"] = stale - (10 if name == "big-old" else 0)
+        watcher = S.WSConn()
+        watcher.subs.add("watched")
+        S.ws_clients.append(watcher)
+        w = S._get_session("watched")
+        w["bytes"] = 40 * 1024 * 1024
+        w["touched"] = stale - 100          # oldest of all, but being watched
+
+        real_budget = S.HISTORY_MEMORY_BUDGET
+        try:
+            S.HISTORY_MEMORY_BUDGET = 20 * 1024 * 1024
+            S.maybe_evict_sessions()
+        finally:
+            S.HISTORY_MEMORY_BUDGET = real_budget
+        check("the evicted session is gone from the cache", "big-old" not in S.sessions)
+        check("the watched session survives despite being oldest and largest",
+              "watched" in S.sessions)
+        # Eviction is safe precisely because the log is derived: asking for
+        # the session again gives a clean, empty, re-seedable state.
+        revived = S._get_session("big-old")
+        check("an evicted session comes back empty and unseeded",
+              revived["log"] == [] and revived["seeded"] is False and revived["bytes"] == 0)
+        S.sessions.clear()
+        S.ws_clients.clear()
 
     # ── Backpressure ────────────────────────────────────────────────────
     # A tab that stops reading must cost this process a bounded amount of

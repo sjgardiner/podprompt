@@ -205,12 +205,129 @@ function makeHarness() {
 
 // ── The caller that matters ──────────────────────────────────────────────
 {
-  const body = bodyOf(html, "applyHistoryPage");
+  const body = bodyOf(html, "pumpHistoryQueue");
   check("the history replay runs inside a batch",
     /withFeedBatch\(\(\) => \{[\s\S]{0,300}applyHistoryEntry/.test(body), body.slice(0, 200));
-  const handler = html.slice(html.indexOf("streamBus.addEventListener('history-page'"), 
-                             html.indexOf("streamBus.addEventListener('history-page'") + 1400);
-  check("every page goes through it", /applyHistoryPage\(entries\)/.test(handler));
+  const at = html.indexOf("streamBus.addEventListener('history-page'");
+  check("every page goes through it",
+    /applyHistoryPage\(Array\.isArray\(page\.entries\)/.test(html.slice(at, at + 1400)));
+}
+
+// ── Chunked apply ────────────────────────────────────────────────────────
+// A page is applied across animation frames so the tab paints and stays
+// responsive while it fills, instead of locking up for the whole apply. The
+// total work is unchanged; only the freeze goes away.
+{
+  function makeApplyHarness() {
+    const st = { applied: [], frames: [], feedOrder: [], scrollBottoms: 0, scrollTop: 0 };
+    const feed = {
+      get scrollHeight() { return 100 + st.feedOrder.length * 10; },
+      get scrollTop() { return st.scrollTop; },
+      set scrollTop(v) { st.scrollTop = v; },
+    };
+    const api = new Function(
+      "feed", "feedOrder", "applyHistoryEntry", "withFeedBatch", "scrollBottom",
+      "requestAnimationFrame", "cancelAnimationFrame", "HISTORY_CHUNK", "st",
+      `const historyQueue = []; let historyApplyHandle = null;
+       ${bodyOf(html, "applyHistoryPage")}
+       ${bodyOf(html, "cancelHistoryApply")}
+       ${bodyOf(html, "pumpHistoryQueue")}
+       return { applyHistoryPage, cancelHistoryApply,
+                pending: () => historyQueue.length,
+                busy: () => historyApplyHandle !== null };`,
+    )(
+      feed, st.feedOrder,
+      (e) => { st.applied.push(e.id); st.feedOrder.unshift(e.id); },
+      (fn) => fn(),
+      () => { st.scrollBottoms++; },
+      (cb) => { st.frames.push(cb); return st.frames.length; },
+      (id) => { st.frames[id - 1] = null; },
+      5, st,
+    );
+    // Drive the fake compositor.
+    st.flush = (max = 200) => {
+      let n = 0;
+      while (n++ < max) {
+        const due = st.frames.splice(0);
+        const live = due.filter(Boolean);
+        if (!live.length) break;
+        for (const cb of live) cb();
+      }
+      return n;
+    };
+    return { api, st };
+  }
+
+  // Ten entries at five per slice: the first runs immediately, the rest
+  // across frames.
+  {
+    const { api, st } = makeApplyHarness();
+    const page = Array.from({ length: 10 }, (_, i) => ({ id: `e${i}` }));
+    api.applyHistoryPage(page);
+    check("the first slice runs without waiting for a frame",
+      st.applied.length === 5, st.applied.length);
+    check("and the rest is scheduled", st.frames.length === 1);
+    st.flush();
+    check("every entry is eventually applied", st.applied.length === 10, st.applied.length);
+    // Newest-first application, each front-inserted, is what puts the feed
+    // in chronological order.
+    check("entries are applied newest-first",
+      st.applied.join(",") === "e9,e8,e7,e6,e5,e4,e3,e2,e1,e0", st.applied.join(","));
+    check("so the feed ends up chronological",
+      st.feedOrder.join(",") === "e0,e1,e2,e3,e4,e5,e6,e7,e8,e9", st.feedOrder.join(","));
+    check("nothing is left pending", api.pending() === 0 && !api.busy());
+  }
+
+  // A first page lands at the newest message; later pages anchor instead,
+  // or the line being read walks off-screen.
+  {
+    const { api, st } = makeApplyHarness();
+    api.applyHistoryPage(Array.from({ length: 10 }, (_, i) => ({ id: `a${i}` })));
+    st.flush();
+    check("the first page scrolls to the newest message", st.scrollBottoms > 0);
+    const bottoms = st.scrollBottoms;
+    st.scrollTop = 0;
+    api.applyHistoryPage(Array.from({ length: 10 }, (_, i) => ({ id: `b${i}` })));
+    st.flush();
+    check("a later page does not jump to the bottom", st.scrollBottoms === bottoms);
+    check("it anchors the viewport instead", st.scrollTop > 0, st.scrollTop);
+  }
+
+  // THE ORDERING HAZARD. Two pages applied alternately would comb their
+  // rows together; they must be applied strictly one after the other.
+  {
+    const { api, st } = makeApplyHarness();
+    api.applyHistoryPage(Array.from({ length: 8 }, (_, i) => ({ id: `new${i}` })));
+    api.applyHistoryPage(Array.from({ length: 8 }, (_, i) => ({ id: `old${i}` })));
+    check("a second page queues behind the first", api.pending() === 2, api.pending());
+    st.flush();
+    check("pages are not interleaved",
+      st.applied.slice(0, 8).every((id) => id.startsWith("new"))
+      && st.applied.slice(8).every((id) => id.startsWith("old")),
+      st.applied.join(","));
+    check("and all of both arrive", st.applied.length === 16, st.applied.length);
+  }
+
+  // Switching session mid-apply must not keep painting the old transcript
+  // into the new one's feed.
+  {
+    const { api, st } = makeApplyHarness();
+    api.applyHistoryPage(Array.from({ length: 20 }, (_, i) => ({ id: `x${i}` })));
+    const partial = st.applied.length;
+    api.cancelHistoryApply();
+    st.flush();
+    check("cancelling stops the apply", st.applied.length === partial, st.applied.length);
+    check("and empties the queue", api.pending() === 0 && !api.busy());
+  }
+
+  // An empty page is common — it is what a cold session gets on subscribe —
+  // and must not schedule anything.
+  {
+    const { api, st } = makeApplyHarness();
+    api.applyHistoryPage([]);
+    check("an empty page schedules no work",
+      st.frames.length === 0 && api.pending() === 0 && !api.busy());
+  }
 }
 
 if (failures.length) {

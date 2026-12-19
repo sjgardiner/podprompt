@@ -3479,31 +3479,15 @@ function bindStreamHandlers() {
   // background seed finishes, and once per scroll-back request.
   streamBus.addEventListener('history-page', e => {
     const page = JSON.parse(e.data) || {};
-    const entries = Array.isArray(page.entries) ? page.entries : [];
-    // "Was this feed empty" decides between two incompatible scroll
-    // behaviours below, and it has to be read BEFORE anything is inserted.
-    const wasEmpty = feedOrder.length === 0;
-    const heightBefore = wasEmpty ? 0 : feed.scrollHeight;
-
-    applyHistoryPage(entries);
-
+    // The cursor advances as soon as the page ARRIVES, not when it finishes
+    // rendering: the two are no longer the same moment, and a scroll that
+    // asked for more in between must not be answered with the page we are
+    // already holding.
     historyHasMore = !!page.hasMore;
     if (page.oldestId) historyOldestId = page.oldestId;
     historyPageInFlight = false;
     updateHistoryTop();
-
-    if (wasEmpty) {
-      // The first page of a session. Transcripts are read from the end, so
-      // land at the newest message — the same place the feed used to end up
-      // when history arrived one appended entry at a time.
-      scrollBottom();
-    } else {
-      // Scroll anchoring. Prepending moves everything down by exactly the
-      // height that was added, so the line being read would otherwise jump
-      // off-screen — which is the single thing that makes infinite scroll
-      // feel broken. One forced layout, deliberately, and only here.
-      feed.scrollTop += feed.scrollHeight - heightBefore;
-    }
+    applyHistoryPage(Array.isArray(page.entries) ? page.entries : []);
   });
 
   // Ephemeral turn-in-flight signal from driver.mjs (not part of message_log
@@ -4159,6 +4143,7 @@ let historyOldestId = null;
 let historyPageInFlight = false;
 
 function resetHistoryPaging() {
+  cancelHistoryApply();
   historyHasMore = false;
   historyOldestId = null;
   historyPageInFlight = false;
@@ -4184,14 +4169,73 @@ function requestOlderHistory() {
   }));
 }
 
-// Applying a page is its own function so the scroll handling above stays
-// readable, and so there is one place to change how the work is scheduled.
+// Applying a page, a slice at a time, across animation frames.
+//
+// WHAT THIS BUYS, and what it does not. The total work is identical — every
+// bubble still gets built. What changes is that control returns to the
+// browser between slices, so the page paints as it fills and stays
+// responsive to input, instead of locking up for the whole apply with
+// nothing on screen. It is a fix for how long the tab is FROZEN, not for
+// how long the work takes; bounding the work is what paging does.
+//
+// Pages are applied strictly one after another, never interleaved. Each
+// entry is front-inserted, so the order of application IS the order in the
+// feed — two pages applied alternately would comb their rows together.
+const HISTORY_CHUNK = 120;
+const historyQueue = [];
+let historyApplyHandle = null;
+
 function applyHistoryPage(entries) {
-  withFeedBatch(() => {
-    // Newest-first, each front-inserted, which lands them in chronological
-    // order — see the history-page handler and feed.test.mjs.
-    for (let i = entries.length - 1; i >= 0; i--) applyHistoryEntry(entries[i]);
-  });
+  if (!Array.isArray(entries) || !entries.length) return;
+  historyQueue.push(entries);
+  if (historyApplyHandle === null) pumpHistoryQueue();
+}
+
+// A page half-applied into a feed that is about to be emptied is wasted work
+// at best and, if the queue survived, rows from the previous session at
+// worst.
+function cancelHistoryApply() {
+  if (historyApplyHandle !== null) cancelAnimationFrame(historyApplyHandle);
+  historyApplyHandle = null;
+  historyQueue.length = 0;
+}
+
+function pumpHistoryQueue() {
+  const entries = historyQueue[0];
+  if (!entries) { historyApplyHandle = null; return; }
+  // Read once per page, before anything is inserted: it decides between two
+  // incompatible scroll behaviours and must not be re-read mid-apply.
+  const wasEmpty = feedOrder.length === 0;
+  let i = entries.length - 1;
+
+  const step = () => {
+    const heightBefore = wasEmpty ? 0 : feed.scrollHeight;
+    const stop = Math.max(-1, i - HISTORY_CHUNK);
+    withFeedBatch(() => {
+      // Newest-first, each front-inserted, which lands them in chronological
+      // order — see feed.test.mjs.
+      for (; i > stop; i--) applyHistoryEntry(entries[i]);
+    });
+    if (wasEmpty) {
+      // The first page of a session: stay at the newest message while older
+      // slices fill in above, which is where a transcript is read from.
+      scrollBottom();
+    } else {
+      // Scroll anchoring, per slice rather than per page. Prepending moves
+      // everything down by exactly the height added, so without this the
+      // line being read walks off-screen — the single thing that makes
+      // scroll-back feel broken. Adjusting only at the end would let the
+      // viewport visibly drift for the frames in between.
+      feed.scrollTop += feed.scrollHeight - heightBefore;
+    }
+    if (i >= 0) { historyApplyHandle = requestAnimationFrame(step); return; }
+    historyQueue.shift();
+    historyApplyHandle = historyQueue.length ? requestAnimationFrame(pumpHistoryQueue) : null;
+  };
+
+  // The first slice runs NOW rather than next frame: a short page should not
+  // wait on the compositor to show anything at all.
+  step();
 }
 
 if (historyTop) {

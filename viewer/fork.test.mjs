@@ -377,6 +377,33 @@ function arrowConstOf(text, name) {
   }
 }
 
+// ── An empty fork is a failed read, never an answer ──────────────────────
+//
+// Both backends return [] rather than throwing on an id they cannot place,
+// deliberately: a brand-new session that has never been prompted is
+// indistinguishable from a misrouted lookup from the backend's own point of
+// view. A fork is the exception that can be judged — the SDK will not branch
+// a session with no messages, so its transcript exists before its first turn
+// and an empty read is always the lookup having gone to the wrong place.
+//
+// It matters because server.py SEALS a session on one empty 200 with a known
+// backend, irreversibly for the life of the process. That is what left a
+// 22,243-row branch blank through every reload until the viewer restarted.
+{
+  const route = src.slice(src.indexOf('path === "/session-history"'));
+  const body = route.slice(0, route.indexOf("res.writeHead(200"));
+  check("the route refuses an empty history for a fork",
+    /history\.length === 0\s*\n?\s*&& sessionRelations\[sessionId\]\?\.childKind === "fork"/.test(body),
+    body.slice(-900));
+  check("and refuses it with 502, the same clean failure as a throw",
+    /childKind === "fork"\)\s*\{[\s\S]{0,400}?res\.writeHead\(502/.test(body));
+  check("the refusal is keyed off the durable relation, not the in-memory pre-seed",
+    !/preSeeds\.get\(sessionId\)\?\.bootstrapped/.test(body));
+  check("an ordinary session reading empty is still served as an empty history",
+    /Array\.isArray\(history\) && history\.length === 0/.test(body)
+    && !/history\.length === 0\)\s*\{\s*\n\s*res\.writeHead\(502/.test(body));
+}
+
 // ── Both backends implement the contract ─────────────────────────────────
 {
   check("claude-code imports the SDK's forkSession", /forkSession as sdkForkSession/.test(cc));
@@ -385,6 +412,61 @@ function arrowConstOf(text, name) {
     /const \{ sessionId: forkId \} = await sdkForkSession/.test(cc));
   check("claude-code normalises the boundary before passing it on",
     /upToMessageId: transcriptUuidOfEntryId\(boundaryEntryId\)/.test(cc));
+
+  // ── A BRANCH MUST BE READABLE BEFORE IT HAS EVER RUN A TURN ───────────
+  //
+  // This is the one property no other session kind has, and the one that
+  // broke. Every history read resolves a project folder through
+  // cwdForSession, whose middle term is an index built ONCE at construction
+  // by discoverProjects() and never rescanned. Ordinary sessions never
+  // notice: they have run a turn, so runTurn's state supplies a cwd that
+  // arrives as fallbackCwd. A fork that nobody has prompted yet has no
+  // state at all, so if its id is not in the index the lookup silently
+  // yields cwdRoot — and a branch of a trunk living in a subdirectory reads
+  // as EMPTY, with its transcript intact in the folder next door.
+  {
+    const makeIndex = () => ({ sessionIdToCwd: new Map([["trunk", "/workspace/analysis"]]) });
+    const build = (knownProjects, cwdRoot) => new Function(
+      "knownProjects", "cwdRoot",
+      `${bodyOf(cc, "cwdForSession")}; return cwdForSession;`,
+    )(knownProjects, cwdRoot);
+
+    const idx = makeIndex();
+    const cwdForSession = build(idx, "/workspace");
+
+    check("a session the startup scan found resolves to its own project",
+      cwdForSession("trunk", null) === "/workspace/analysis");
+    check("an in-memory cwd outranks the index",
+      cwdForSession("trunk", "/workspace/other") === "/workspace/other");
+    // The hazard, pinned so it cannot be mistaken for correct behaviour.
+    check("an id the scan never saw falls back to the root",
+      cwdForSession("branch", null) === "/workspace");
+    check("...which is the WRONG folder when the trunk is in a subdirectory",
+      cwdForSession("branch", null) !== cwdForSession("trunk", null));
+
+    // What forkSession now does at creation time closes exactly that gap.
+    idx.sessionIdToCwd.set("branch", cwdForSession("trunk", null));
+    check("a branch registered at fork time resolves with no turn and no state",
+      cwdForSession("branch", null) === "/workspace/analysis");
+    check("and lands in the same project as its trunk",
+      cwdForSession("branch", null) === cwdForSession("trunk", null));
+  }
+
+  // The registration itself. Asserted on the shipped source because the
+  // method is a property of the backend object, not a declaration bodyOf()
+  // can lift out.
+  {
+    const fn = cc.slice(cc.indexOf("async forkSession(sessionId, {"));
+    const body = fn.slice(0, fn.indexOf("\n    },"));
+    check("claude-code resolves the fork's dir once, into a binding",
+      /const dir = cwdForSession\(sessionId, fallbackCwd\)/.test(body), body.slice(0, 200));
+    check("claude-code hands that same dir to the SDK",
+      /sdkForkSession\(sessionId, \{\s*\n\s*dir,/.test(body), body.slice(0, 300));
+    check("claude-code records where the branch lives, keyed by the NEW id",
+      /knownProjects\.sessionIdToCwd\.set\(forkId, dir\)/.test(body), body.slice(-300));
+    check("and records it only once the SDK has actually returned an id",
+      body.indexOf("if (!forkId) throw") < body.indexOf("sessionIdToCwd.set(forkId"));
+  }
 
   check("opencode exposes forkSession", /async forkSession\(sessionId, \{/.test(oc));
 

@@ -2659,12 +2659,36 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
     // resuming that is a hard API error. The driver owns that judgement
     // (forkBoundaryFor); this just does as it is told.
     async forkSession(sessionId, { boundaryEntryId = null, title = null, fallbackCwd = null } = {}) {
+      const dir = cwdForSession(sessionId, fallbackCwd);
       const { sessionId: forkId } = await sdkForkSession(sessionId, {
-        dir: cwdForSession(sessionId, fallbackCwd),
+        dir,
         ...(boundaryEntryId ? { upToMessageId: transcriptUuidOfEntryId(boundaryEntryId) } : {}),
         ...(title ? { title } : {}),
       });
       if (!forkId) throw new Error("claude-code forked a session with no id");
+      // WHERE THE BRANCH LIVES, RECORDED THE MOMENT IT IS MADE. The SDK writes
+      // the new transcript into the SOURCE's project folder, so the branch's
+      // cwd is the dir we just used to find the source — and `dir` is
+      // self-validating here, because a wrong one could not have located the
+      // source to fork it in the first place.
+      //
+      // Recording it is not optional. discoverProjects() runs ONCE, at
+      // construction, and is never rescanned, so an id minted afterwards is
+      // absent from sessionIdToCwd for the life of the process. Every other
+      // session survives that because it has run a turn, and runTurn's state
+      // carries a cwd that arrives here as `fallbackCwd`. A FORK IS THE ONE
+      // SESSION KIND THAT CAN BE READ BEFORE IT HAS EVER RUN A TURN — that is
+      // the whole point of it — so there is no state to fall back on, and
+      // cwdForSession would hand getSessionHistory the cwdRoot default. Read a
+      // branch of a trunk that lives in a subdirectory and you get a clean,
+      // empty, entirely wrong answer: the transcript is right there on disk,
+      // in the folder next door. Measured on a 22,243-row branch that the
+      // viewer showed as a blank conversation.
+      //
+      // Same rule as resolveValidCwd: anything this backend creates itself is
+      // known the moment it happens, and discovery exists only for sessions
+      // this process did not create.
+      knownProjects.sessionIdToCwd.set(forkId, dir);
       return { sessionId: forkId };
     },
 

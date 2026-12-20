@@ -553,6 +553,10 @@ HISTORY_MEMORY_BUDGET = 64 * 1024 * 1024
 # a re-fetch of something the user is flipping back and forth between.
 EVICT_MIN_IDLE_SECONDS = 120
 
+# How many consecutive empty reads it takes before a session is sealed as
+# genuinely having no history. One is too few: see the seal in _seed_worker.
+EMPTY_SEAL_ATTEMPTS = 3
+
 
 def sessions_to_evict(snapshot, budget: int, now: float) -> list:
     """Which sessions to drop, least-recently-touched first.
@@ -612,6 +616,9 @@ def _get_session(session_id: str) -> dict:
         if s is None:
             s = {"log": [], "seeded": False, "seeding": False, "retry_scheduled": False,
                  "history_ids": set(), "last_status": {},
+                 # How many times in a row this session has been fetched and
+                 # come back with nothing. See _seed_worker's seal.
+                 "empty_reads": 0,
                  # For eviction: roughly how much this transcript costs,
                  # and when anyone last cared about it.
                  "bytes": 0, "touched": time.time()}
@@ -814,8 +821,31 @@ def _seed_worker(session_id: str, backend: str | None):
         # isn't left waiting on nothing) but stays eligible for a retry,
         # hopefully by then armed with the real backend (viewer.html's boot
         # sequence resolves it before the first connect in the common case).
-        if entries or backend:
+        #
+        # HARDENING: content seals immediately, EMPTINESS HAS TO REPEAT. The
+        # seal is irreversible for the life of this process, so the bar for
+        # reaching it on no evidence should not be one answer — especially one
+        # the driver itself cannot always vouch for. A branch whose transcript
+        # was looked for in the wrong project folder came back as a clean empty
+        # 200 with a perfectly good backend tag, sealed on the first attempt,
+        # and stayed blank through every reload until the viewer restarted,
+        # with 22,243 rows sitting on disk the whole time.
+        #
+        # Requiring EMPTY_SEAL_ATTEMPTS consecutive empties costs a genuinely
+        # new session nothing visible — it has no history to show either way,
+        # and its live messages broadcast independently of this latch — while
+        # giving anything transient (a driver still warming up, a fork whose
+        # cwd is registered moments later, a backend tag that has just been
+        # corrected) room to produce the real answer. A single non-empty read
+        # at any point ends it immediately. The chain still terminates, which
+        # is the property the seal existed for in the first place.
+        if entries:
+            s["empty_reads"] = 0
             s["seeded"] = True
+        elif backend:
+            s["empty_reads"] += 1
+            if s["empty_reads"] >= EMPTY_SEAL_ATTEMPTS:
+                s["seeded"] = True
 
     if new_entries:
         # Paged like every other delivery. A background seed completing is
@@ -1220,6 +1250,15 @@ class Handler(BaseHTTPRequestHandler):
                     s["seeded"] = False
                     s["seeding"] = False
                     s["retry_scheduled"] = False
+                    # A re-fetch starts the empty-read count over; carrying it
+                    # across would let two unrelated attempts seal a session
+                    # between them.
+                    s["empty_reads"] = 0
+                    # The log these bytes accounted for was just dropped.
+                    # Leaving the figure behind makes every reseeded session
+                    # look permanently expensive to the eviction budget, which
+                    # then evicts something else to make room for nothing.
+                    s["bytes"] = 0
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()

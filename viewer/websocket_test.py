@@ -346,6 +346,75 @@ def main():
         S.sessions.clear()
         S.ws_clients.clear()
 
+    # ── The seed seal: content seals at once, emptiness has to repeat ───
+    #
+    # The seal is irreversible for the life of the process — once a session is
+    # marked seeded, _ensure_seeded short-circuits every later connect — so
+    # what it takes to REACH it on no evidence is a correctness property, not
+    # a tuning knob. It used to take one empty answer with a backend tag. A
+    # fork whose transcript was looked for in the wrong project folder
+    # produced exactly that: a clean, well-formed, entirely wrong empty 200,
+    # sealed on the first attempt, leaving a 22,243-row branch blank through
+    # every reload until the viewer was restarted.
+    if True:
+        S.sessions.clear()
+        S.ws_clients.clear()
+        real_fetch = S._fetch_session_history
+        real_retry = S._schedule_seed_retry
+        answer = []
+
+        def fake_fetch(session_id, backend=None):
+            return list(answer)
+
+        try:
+            S._fetch_session_history = fake_fetch
+            # The retry chain would otherwise race this test from a daemon
+            # thread; the chaining itself is not what is under test here.
+            S._schedule_seed_retry = lambda session_id, backend: None
+
+            answer = []
+            for attempt in range(1, S.EMPTY_SEAL_ATTEMPTS):
+                S._seed_worker("branch", "claude-code")
+                s = S._get_session("branch")
+                check(f"an empty read does not seal on attempt {attempt}",
+                      s["seeded"] is False, s)
+                check(f"and the empty run is counted at {attempt}",
+                      s["empty_reads"] == attempt, s["empty_reads"])
+            S._seed_worker("branch", "claude-code")
+            check("the seal lands once emptiness is confirmed",
+                  S._get_session("branch")["seeded"] is True)
+
+            # Content is never ambiguous, so it needs no confirming.
+            S.sessions.clear()
+            answer = []
+            S._seed_worker("late", "claude-code")
+            check("a session that read empty once is still unsealed",
+                  S._get_session("late")["seeded"] is False)
+            answer = [{"role": "user", "text": "the history that was there all along",
+                       "id": "h1"}]
+            S._seed_worker("late", "claude-code")
+            late = S._get_session("late")
+            check("one real answer seals immediately", late["seeded"] is True)
+            check("and the history actually lands in the log",
+                  [e["text"] for e in late["log"]] == ["the history that was there all along"],
+                  late["log"])
+            check("and the empty-run count is cleared", late["empty_reads"] == 0)
+
+            # Unchanged: an empty read from a caller that could not even name
+            # the backend stays inconclusive however often it repeats, because
+            # it may simply have asked the wrong one.
+            S.sessions.clear()
+            answer = []
+            for _ in range(S.EMPTY_SEAL_ATTEMPTS + 2):
+                S._seed_worker("untagged", None)
+            check("an untagged empty read never seals, however often it repeats",
+                  S._get_session("untagged")["seeded"] is False)
+        finally:
+            S._fetch_session_history = real_fetch
+            S._schedule_seed_retry = real_retry
+            S.sessions.clear()
+            S.ws_clients.clear()
+
     # ── Backpressure ────────────────────────────────────────────────────
     # A tab that stops reading must cost this process a bounded amount of
     # memory and then be dropped, not grow without limit.

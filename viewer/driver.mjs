@@ -5314,6 +5314,26 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: e.message }));
       return;
     }
+    // AN EMPTY FORK IS NEVER THE TRUTH. Every other session can legitimately
+    // read empty — brand new, never prompted, no transcript yet — which is why
+    // the backends return [] rather than throwing on an id they cannot place.
+    // A fork cannot: its transcript exists on disk before its first turn (the
+    // SDK refuses to branch a session with no messages at all), so nothing
+    // here came back empty because the branch is empty. It came back empty
+    // because the read went somewhere the transcript isn't.
+    //
+    // Reported as a failure for exactly the reason the catch above gives: an
+    // empty 200 is indistinguishable from a real answer, and server.py seals a
+    // session on one. That seal is what turned a located-in-the-wrong-folder
+    // read into a branch that stayed blank through every reload until the
+    // viewer was restarted. A 502 leaves it unsealed and retrying instead.
+    if (Array.isArray(history) && history.length === 0
+        && sessionRelations[sessionId]?.childKind === "fork") {
+      console.error(`[driver] /session-history: fork ${sessionId} read empty — refusing to serve it as history`);
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "fork transcript not found" }));
+      return;
+    }
     // Re-attach provenance the transcript still evidences but the converted
     // history has dropped. Only ever ADDS an origin — an entry that already
     // has one (a backend that learns to carry it) is left alone.

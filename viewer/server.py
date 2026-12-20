@@ -427,7 +427,7 @@ def _page_limit(value) -> int:
     return max(1, min(n, HISTORY_PAGE_MAX))
 
 
-def history_page(log: list, rows: list, limit: int) -> dict:
+def history_page(log: list, rows: list, limit: int, kind: str = "page") -> dict:
     """The newest `limit` of `rows`, plus what the client needs to ask for more.
 
     `rows` is the slice being offered (the whole log on subscribe, everything
@@ -440,6 +440,13 @@ def history_page(log: list, rows: list, limit: int) -> dict:
     live messages and at the head when a background seed merges history, so
     any numeric offset is unstable at both ends; an id the client is holding
     is the one thing both sides can agree on.
+
+    `kind` says WHO ASKED. "page" is a reply to this tab — the connect replay
+    or a scroll-back it requested. "seed" is unsolicited: a background merge
+    finished and everyone watching is being told. The client cannot tell them
+    apart from content (both are blocks of history, both belong above what it
+    is already showing) and it has to, because it front-inserts them and only
+    one of them can be the oldest thing it holds.
     """
     page = rows[-limit:] if limit and len(rows) > limit else list(rows)
     oldest = page[0].get("id") if page else None
@@ -449,7 +456,7 @@ def history_page(log: list, rows: list, limit: int) -> dict:
             if e.get("id") == oldest:
                 before = i
                 break
-    return {"entries": page, "hasMore": before > 0, "oldestId": oldest}
+    return {"entries": page, "hasMore": before > 0, "oldestId": oldest, "kind": kind}
 
 
 def ws_send_history_page(conn: WSConn, session_id: str, rows: list, limit: int):
@@ -471,7 +478,7 @@ def ws_broadcast_history_page(session_id: str, rows: list, limit: int):
     with sessions_lock:
         log = list(s["log"])
         targets = [c for c in ws_clients if session_id in c.subs]
-    payload = json.dumps(history_page(log, rows, limit))
+    payload = json.dumps(history_page(log, rows, limit, kind="seed"))
     dead = []
     for c in targets:
         if not c.send_event("session", "history-page", payload, session_id):

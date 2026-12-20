@@ -210,7 +210,107 @@ function makeHarness() {
     /withFeedBatch\(\(\) => \{[\s\S]{0,300}applyHistoryEntry/.test(body), body.slice(0, 200));
   const at = html.indexOf("streamBus.addEventListener('history-page'");
   check("every page goes through it",
-    /applyHistoryPage\(Array\.isArray\(page\.entries\)/.test(html.slice(at, at + 1400)));
+    /applyHistoryPage\(Array\.isArray\(page\.entries\)/.test(html.slice(at, at + 2600)));
+}
+
+// ── Which page is allowed to prepend ─────────────────────────────────────
+//
+// THE BUG THIS GUARDS. Front-insertion is only correct while every arriving
+// page is older than everything already on screen. A scroll-back sequence
+// keeps that true by construction — each request asks for what precedes the
+// last page. A background seed does not: it lands when the server's fetch
+// happens to finish. Let one in while a scroll-back is outstanding and the
+// seed prepends the transcript's oldest rows, the reply then prepends NEWER
+// rows above them, and the feed reads out of order with nothing to show for
+// it — no error, no gap, just a conversation that no longer makes sense.
+//
+// Behavioural rather than a grep, because the whole fix is one condition and
+// a grep would pass the moment it stopped being reached.
+{
+  const at = html.indexOf("streamBus.addEventListener('history-page'");
+  if (at < 0) throw new Error("no longer handles history-page");
+  const open = html.indexOf("{", html.indexOf("e => ", at));
+  let depth = 0, close = -1;
+  for (let k = open; k < html.length; k++) {
+    if (html[k] === "{") depth++;
+    else if (html[k] === "}" && --depth === 0) { close = k; break; }
+  }
+  const handlerBody = html.slice(open, close + 1);
+
+  const makeHandler = (init) => {
+    const st = { applied: [], topRefreshes: 0 };
+    const api = new Function(
+      "applyHistoryPage", "updateHistoryTop", "st", "init",
+      `let historyHasMore = init.hasMore;
+       let historyOldestId = init.oldestId;
+       let historyPageInFlight = init.inFlight;
+       const onPage = (e) => ${handlerBody};
+       return { onPage, state: () => ({ hasMore: historyHasMore,
+                                        oldestId: historyOldestId,
+                                        inFlight: historyPageInFlight }) };`,
+    )(
+      (entries) => { st.applied.push(...entries.map((x) => x.id)); },
+      () => { st.topRefreshes++; },
+      st, init,
+    );
+    return { ...api, st, send: (page) => api.onPage({ data: JSON.stringify(page) }) };
+  };
+
+  const seedPage = { kind: "seed", entries: [{ id: "old1" }], hasMore: true, oldestId: "old1" };
+  const replyPage = { kind: "page", entries: [{ id: "mid1" }], hasMore: true, oldestId: "mid1" };
+
+  // THE RACE ITSELF.
+  {
+    const h = makeHandler({ hasMore: true, oldestId: "cursor", inFlight: true });
+    h.send(seedPage);
+    check("a seed page is dropped while a scroll-back is outstanding",
+      h.st.applied.length === 0, h.st.applied);
+    const s = h.state();
+    check("the outstanding request keeps its in-flight flag", s.inFlight === true, s);
+    check("and keeps its cursor, so the reply still lands in order",
+      s.oldestId === "cursor", s);
+    // The reply it was waiting for still arrives and is applied normally.
+    h.send(replyPage);
+    check("the reply is applied once it arrives", h.st.applied.join() === "mid1", h.st.applied);
+    check("and the cursor advances to it", h.state().oldestId === "mid1");
+    check("and the request is no longer in flight", h.state().inFlight === false);
+  }
+
+  // The ordinary case must be untouched: a seed with nothing outstanding is
+  // exactly how a late-seeded session gets its history at all.
+  {
+    const h = makeHandler({ hasMore: false, oldestId: null, inFlight: false });
+    h.send(seedPage);
+    check("a seed page with nothing outstanding is applied",
+      h.st.applied.join() === "old1", h.st.applied);
+    check("and sets the cursor", h.state().oldestId === "old1");
+    check("and carries hasMore through", h.state().hasMore === true);
+  }
+
+  // Only a seed is ever dropped. A reply arriving while in flight IS the
+  // thing we are waiting for.
+  {
+    const h = makeHandler({ hasMore: true, oldestId: "cursor", inFlight: true });
+    h.send(replyPage);
+    check("a requested page is never dropped", h.st.applied.join() === "mid1", h.st.applied);
+  }
+
+  // Defensive: an untagged page (an older server, a payload that lost the
+  // field) must behave as it always did rather than being silently discarded.
+  {
+    const h = makeHandler({ hasMore: true, oldestId: "cursor", inFlight: true });
+    h.send({ entries: [{ id: "u1" }], hasMore: false, oldestId: "u1" });
+    check("an untagged page is treated as a reply, not dropped",
+      h.st.applied.join() === "u1", h.st.applied);
+  }
+
+  // An empty seed page is still a seed: dropping it must not clear the flag.
+  {
+    const h = makeHandler({ hasMore: true, oldestId: "cursor", inFlight: true });
+    h.send({ kind: "seed", entries: [], hasMore: false, oldestId: null });
+    check("an empty seed page cannot clear the in-flight flag either",
+      h.state().inFlight === true && h.state().hasMore === true, h.state());
+  }
 }
 
 // ── Chunked apply ────────────────────────────────────────────────────────

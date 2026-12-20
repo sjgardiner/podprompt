@@ -242,6 +242,45 @@ def main():
     check("a page offered a slice still sees the log behind it",
           tail_only["hasMore"] is True, tail_only)
 
+    # WHO ASKED FOR THIS PAGE. The client front-inserts every page it is
+    # given, which is only correct while each one is older than everything it
+    # is already showing. A scroll-back sequence guarantees that; a background
+    # seed, landing whenever the server's fetch finishes, does not. The two
+    # are indistinguishable by content — both are blocks of history that
+    # belong above the live view — so the label is the only thing the client
+    # can tell them apart by, and without it a seed landing mid-scroll-back
+    # prepends old rows under newer ones.
+    check("a page says it is a reply by default", S.history_page(log, log, 3)["kind"] == "page")
+    check("an empty page is still labelled", S.history_page([], [], 3)["kind"] == "page")
+
+    if True:
+        S.sessions.clear()
+        S.ws_clients.clear()
+        seeded = S._get_session("tagged")
+        with S.sessions_lock:
+            seeded["log"] = list(log)
+
+        conn = S.WSConn()
+        sent = []
+        conn.send_event = lambda ev, name, data, sid=None: (sent.append((name, json.loads(data))), True)[1]
+        S.ws_send_history_page(conn, "tagged", log, 3)
+        check("a page sent to one tab is labelled a reply",
+              sent and sent[-1][1]["kind"] == "page", sent[-1] if sent else None)
+
+        watcher = S.WSConn()
+        broadcast = []
+        watcher.subs.add("tagged")
+        watcher.send_event = lambda ev, name, data, sid=None: (broadcast.append((name, json.loads(data))), True)[1]
+        S.ws_clients.append(watcher)
+        S.ws_broadcast_history_page("tagged", log, 3)
+        check("a background seed broadcast is labelled a seed",
+              broadcast and broadcast[-1][1]["kind"] == "seed",
+              broadcast[-1] if broadcast else None)
+        check("and is otherwise an ordinary page",
+              broadcast[-1][1]["entries"] and "oldestId" in broadcast[-1][1])
+        S.sessions.clear()
+        S.ws_clients.clear()
+
     check("an absent limit falls back to the default",
           S._page_limit(None) == S.HISTORY_PAGE_DEFAULT)
     check("a limit is floored at one", S._page_limit(0) == 1)

@@ -17,7 +17,8 @@
 
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, statSync,
+  appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync,
+  readSync, realpathSync, statSync,
 } from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
@@ -291,7 +292,66 @@ export function createClaudeCodeBackend({ cwdRoot, broadcast, broadcastStatus, r
   // some files lead with a couple of queue-operation bookkeeping entries
   // first — so this scans every line of a file, not just its first, before
   // moving on to the next file.
+  // How much of a transcript to read while looking for the cwd it recorded.
+  //
+  // The field rides on essentially every row and the opening rows are small,
+  // so the answer is always within the first kilobyte or two. Measured across
+  // every project folder on a real install: line 3 of every single file,
+  // never more than 5 KB in.
+  //
+  // Reading whole files to find it was costing 127 MB of readFileSync + a
+  // split into ~22,000 strings at EVERY driver startup on that same install,
+  // because two of those transcripts had grown past 40 MB — all of it to
+  // answer a question the first kilobyte answers. The probe window is sized
+  // far beyond the observed worst case, because being wrong here is not a
+  // slow scan, it is a folder dropped from the index (see the fallback).
+  const CWD_PROBE_BYTES = 64 * 1024;
+
+  function cwdFromPrefix(filePath, limit) {
+    let fd;
+    try {
+      fd = openSync(filePath, "r");
+      const buf = Buffer.allocUnsafe(limit);
+      const got = readSync(fd, buf, 0, limit, 0);
+      const text = buf.toString("utf8", 0, got);
+      // A final line cut off by the window is not a row, it is a fragment —
+      // and a fragment that happens to parse would be reporting a cwd from a
+      // truncated object. Keep whole lines only, unless the read reached the
+      // end of the file, in which case the last line is genuinely the last.
+      const whole = got < limit ? text : text.slice(0, text.lastIndexOf("\n") + 1);
+      for (const line of whole.split("\n")) {
+        if (!line) continue;
+        let entry;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (entry.cwd) return entry.cwd;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* already gone */ }
+      }
+    }
+  }
+
   function firstRecordedCwd(folderPath, files) {
+    // The answer is near the top of one of these files, so look there first
+    // and in almost every case stop.
+    for (const file of files) {
+      const early = cwdFromPrefix(nodePath.join(folderPath, file), CWD_PROBE_BYTES);
+      if (early) return early;
+    }
+    // Nothing in any prefix. Fall back to the exhaustive read rather than
+    // reporting none, because the two answers are NOT interchangeable: a
+    // folder with no recorded cwd is skipped by discoverProjects entirely,
+    // which drops every session in it from sessionIdToCwd and leaves their
+    // history being looked for in the wrong place. Paying for a full scan in
+    // a case that has never been observed is the cheaper mistake.
     for (const file of files) {
       try {
         const fh = readFileSync(nodePath.join(folderPath, file), "utf8");

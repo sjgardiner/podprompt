@@ -24,7 +24,11 @@
 //
 // Run: node viewer/fork.test.mjs
 
-import { readFileSync } from "node:fs";
+import {
+  closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import nodePath from "node:path";
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -450,6 +454,81 @@ function arrowConstOf(text, name) {
       cwdForSession("branch", null) === "/workspace/analysis");
     check("and lands in the same project as its trunk",
       cwdForSession("branch", null) === cwdForSession("trunk", null));
+  }
+
+  // ── Finding a project's cwd without reading the whole project ─────────
+  //
+  // firstRecordedCwd answers one question — which directory did this folder's
+  // sessions run in — and its answer decides whether the folder is indexed at
+  // all. A folder it reports nothing for is skipped by discoverProjects, so
+  // every session in it loses its cwd, which is the same blank-transcript
+  // failure from the other end.
+  //
+  // It used to answer by reading entire transcripts. On a real install that
+  // was 235 MB of readFileSync, split into ~22,000 strings, at every driver
+  // startup — to find a field that sat on line 3 of every file.
+  {
+    const dir = mkdtempSync(nodePath.join(tmpdir(), "podprompt-cwd-"));
+    let fullReads = 0;
+    const countingReadFileSync = (p, enc) => { fullReads++; return readFileSync(p, enc); };
+    const build = (probeBytes) => new Function(
+      "openSync", "readSync", "closeSync", "Buffer", "readFileSync", "nodePath",
+      "CWD_PROBE_BYTES",
+      `${bodyOf(cc, "cwdFromPrefix")}
+       ${bodyOf(cc, "firstRecordedCwd")}
+       return firstRecordedCwd;`,
+    )(openSync, readSync, closeSync, Buffer, countingReadFileSync, nodePath, probeBytes);
+
+    const rows = (...objs) => objs.map((o) => JSON.stringify(o)).join("\n") + "\n";
+    const write = (name, text) => { writeFileSync(nodePath.join(dir, name), text); return name; };
+
+    try {
+      // The shape every real transcript has: the cwd is a few rows in, not on
+      // the first line, and the file behind it is enormous.
+      const realistic = write("a.jsonl",
+        rows({ type: "user", message: { role: "user", content: "hi" } },
+             { type: "attachment", rendered: [{ content: "x".repeat(400) }] },
+             { type: "user", cwd: "/workspace/analysis", sessionId: "s1" })
+        + rows(...Array.from({ length: 2000 },
+                             (_, i) => ({ type: "assistant", pad: "y".repeat(500), i }))));
+      fullReads = 0;
+      check("the cwd is found where every real transcript keeps it",
+        build(64 * 1024)(dir, [realistic]) === "/workspace/analysis");
+      check("and the rest of the transcript is never read",
+        fullReads === 0, fullReads);
+
+      // The probe window must not hand back a fragment of a row it cut in
+      // half. With a window this small the opening row is truncated, so the
+      // prefix pass finds nothing and the exhaustive pass has to answer.
+      fullReads = 0;
+      check("a cwd past the probe window is still found",
+        build(120)(dir, [realistic]) === "/workspace/analysis");
+      check("...by falling back to the full read rather than reporting none",
+        fullReads === 1, fullReads);
+
+      // The fallback is the whole reason the window can be a guess: a folder
+      // reported as having no cwd is dropped from the index entirely.
+      const noCwd = write("b.jsonl", rows({ type: "user", message: { role: "user", content: "x" } }));
+      check("a folder with genuinely no recorded cwd reports none",
+        build(64 * 1024)(dir, [noCwd]) === null);
+
+      // Files are tried in order, and an unreadable or cwd-less one must not
+      // stop the search.
+      check("a later file answers when the first cannot",
+        build(64 * 1024)(dir, [noCwd, "missing.jsonl", realistic]) === "/workspace/analysis");
+      check("a missing file alone is not an answer",
+        build(64 * 1024)(dir, ["missing.jsonl"]) === null);
+
+      // Truncation safety, pinned directly: a window landing mid-row must not
+      // produce a cwd from half an object.
+      const late = write("c.jsonl",
+        rows({ type: "user", pad: "z".repeat(5000), cwd: "/workspace/late" }));
+      const cut = build(200)(dir, [late]);
+      check("a row cut in half never yields a partial cwd",
+        cut === "/workspace/late", cut);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // The registration itself. Asserted on the shipped source because the

@@ -3479,6 +3479,25 @@ function bindStreamHandlers() {
   // background seed finishes, and once per scroll-back request.
   streamBus.addEventListener('history-page', e => {
     const page = JSON.parse(e.data) || {};
+    // AN UNSOLICITED PAGE CANNOT CUT IN FRONT OF ONE WE ASKED FOR.
+    //
+    // Every page is front-inserted, which is only correct while each one is
+    // older than everything already shown — true of a scroll-back sequence,
+    // because each asks for what precedes the last. A background seed is not
+    // part of that sequence. It lands whenever the server's fetch happens to
+    // finish, and if that is while a scroll-back is outstanding, the two
+    // blocks arrive in an order neither side chose: the seed prepends the
+    // transcript's oldest rows, then the reply prepends rows that are NEWER
+    // on top of them, and the feed reads out of order with no sign anything
+    // went wrong.
+    //
+    // Dropping the seed page is safe and self-correcting, which is what makes
+    // this the small fix rather than an ordering protocol. Nothing is lost:
+    // the server has already merged that history into its log, so the reply
+    // still on its way was computed against the merged copy, and the next
+    // scroll-back walks into the same rows in the right order. The cursor and
+    // the in-flight flag stay with the request they belong to.
+    if (page.kind === 'seed' && historyPageInFlight) return;
     // The cursor advances as soon as the page ARRIVES, not when it finishes
     // rendering: the two are no longer the same moment, and a scroll that
     // asked for more in between must not be answered with the page we are
